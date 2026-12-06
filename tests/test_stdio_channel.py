@@ -138,6 +138,7 @@ async def test_stderr_tail_and_live_callback_on_nonzero_exit() -> None:
     assert stderr_seen == ["warn-0", "warn-1", "warn-2", "warn-3", "warn-4"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
 async def test_from_fds_pipe_pair() -> None:
     a_r, b_w = os.pipe()
     b_r, a_w = os.pipe()
@@ -256,8 +257,11 @@ async def test_wait_catches_delayed_exit_code_after_stdout_eof() -> None:
 async def test_signal_killed_child_reports_negative_signal() -> None:
     ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(10)"])
     code = await ch.close(graceful_timeout=0.05, terminate_timeout=1.0)
-    assert code == -signal.SIGTERM
-    assert ch.returncode == -signal.SIGTERM
+    if sys.platform == "win32":
+        assert code is not None and code != 0
+    else:
+        assert code == -signal.SIGTERM
+    assert ch.returncode == code
 
 
 async def test_env_none_removes_inherited_var(monkeypatch: pytest.MonkeyPatch) -> None:

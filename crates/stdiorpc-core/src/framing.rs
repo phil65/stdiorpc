@@ -160,8 +160,11 @@ impl FrameDecoder {
                 let piece = &chunk[..nl];
                 let total_len = self.buf.len() + piece.len();
                 if total_len > self.max_frame_bytes {
-                    let preview =
-                        preview_bytes(if !self.buf.is_empty() { &self.buf } else { piece });
+                    let preview = preview_bytes(if !self.buf.is_empty() {
+                        &self.buf
+                    } else {
+                        piece
+                    });
                     self.buf.clear();
                     on_item(DecodedSlice::Skipped {
                         reason: SkipReason::Oversized,
@@ -189,8 +192,11 @@ impl FrameDecoder {
                 chunk = &chunk[nl + 1..];
             } else {
                 if self.buf.len() + chunk.len() > self.max_frame_bytes {
-                    let preview =
-                        preview_bytes(if !self.buf.is_empty() { &self.buf } else { chunk });
+                    let preview = preview_bytes(if !self.buf.is_empty() {
+                        &self.buf
+                    } else {
+                        chunk
+                    });
                     self.buf.clear();
                     self.discarding_line = true;
                     on_item(DecodedSlice::Skipped {

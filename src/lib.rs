@@ -35,7 +35,9 @@ fn parse_framing(code: u8) -> PyResult<Framing> {
     match code {
         FRAMING_NDJSON => Ok(Framing::Ndjson),
         FRAMING_CONTENT_LENGTH => Ok(Framing::ContentLength),
-        _ => Err(PyValueError::new_err(format!("Unknown framing code: {code}"))),
+        _ => Err(PyValueError::new_err(format!(
+            "Unknown framing code: {code}"
+        ))),
     }
 }
 

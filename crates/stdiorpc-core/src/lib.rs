@@ -189,7 +189,10 @@ mod integration_tests {
     fn close_stdin_allows_half_close_before_reading_output() {
         let (waker, signal) = make_waker();
         let ch = StdioChannelCore::spawn(
-            base_spawn("sh", vec!["-c".into(), "cat >/dev/null; echo '{\"done\":true}'".into()]),
+            base_spawn(
+                "sh",
+                vec!["-c".into(), "cat >/dev/null; echo '{\"done\":true}'".into()],
+            ),
             ChannelConfig::default(),
             Some(waker),
         )

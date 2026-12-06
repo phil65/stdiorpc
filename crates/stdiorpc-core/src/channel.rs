@@ -454,7 +454,9 @@ impl StdioChannelCore {
         waker: Option<WakeCallback>,
     ) -> Result<Self, ChannelError> {
         let recorder = match &channel_cfg.record_path {
-            Some(path) => Some(Arc::new(WireRecorder::open(path).map_err(ChannelError::Io)?)),
+            Some(path) => Some(Arc::new(
+                WireRecorder::open(path).map_err(ChannelError::Io)?,
+            )),
             None => None,
         };
 
@@ -747,7 +749,9 @@ impl StdioChannelCore {
         let owned_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_w) };
 
         let recorder = match &channel_cfg.record_path {
-            Some(path) => Some(Arc::new(WireRecorder::open(path).map_err(ChannelError::Io)?)),
+            Some(path) => Some(Arc::new(
+                WireRecorder::open(path).map_err(ChannelError::Io)?,
+            )),
             None => None,
         };
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 
 import pytest
 from stdiorpc import (
@@ -17,6 +18,8 @@ from stdiorpc import (
     RpcRequest,
     current_request_id,
 )
+
+unix_only = pytest.mark.skipif(sys.platform == "win32", reason="Unix pipe-pair test helper")
 
 
 def _pipe_pair(
@@ -35,6 +38,7 @@ def _pipe_pair(
             os.close(fd)
 
 
+@unix_only
 async def test_bidirectional_rpc_raw_bytes_roundtrip() -> None:
     seen_req_ids: list[int | str | None] = []
 
@@ -60,6 +64,7 @@ async def test_bidirectional_rpc_raw_bytes_roundtrip() -> None:
         assert exc_info.value.parsed_data() == {"field": "x"}
 
 
+@unix_only
 async def test_notification_before_response_ordering_barrier() -> None:
     """A request must only return after notifications received before its response finish."""
     events: list[str] = []
@@ -93,6 +98,7 @@ async def test_notification_before_response_ordering_barrier() -> None:
     assert events == ["notif_done", "after_request"]
 
 
+@unix_only
 async def test_notification_handler_can_issue_request_without_deadlock() -> None:
     async def client_handler(msg: RpcRequest | RpcNotification) -> None:
         if isinstance(msg, RpcNotification) and msg.method == "trigger":
@@ -114,6 +120,7 @@ async def test_notification_handler_can_issue_request_without_deadlock() -> None
         await client.wait_for_notifications()
 
 
+@unix_only
 async def test_cancel_request_propagates_and_cancels_server_handler() -> None:
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -138,6 +145,7 @@ async def test_cancel_request_propagates_and_cancels_server_handler() -> None:
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
 
 
+@unix_only
 async def test_pull_mode_and_content_length_lsp() -> None:
     client, server = _pipe_pair(
         left_kwargs={"framing": Framing.CONTENT_LENGTH},
@@ -157,6 +165,7 @@ async def test_pull_mode_and_content_length_lsp() -> None:
         await srv_task
 
 
+@unix_only
 async def test_acp_v2_reject_batches_and_strict_ids() -> None:
     a_r, b_w = os.pipe()
     b_r, a_w = os.pipe()
@@ -208,6 +217,7 @@ async def test_process_exit_error_includes_stderr_tail() -> None:
         assert "fatal: invalid API key" in exc_info.value.stderr_tail
 
 
+@unix_only
 async def test_null_result_and_null_id_preserved() -> None:
     async def server_handler(msg: RpcRequest | RpcNotification) -> bytes | None:
         if isinstance(msg, RpcRequest) and msg.method == "void":
@@ -242,6 +252,7 @@ async def test_null_result_and_null_id_preserved() -> None:
                 os.close(fd)
 
 
+@unix_only
 async def test_cancel_same_chunk_and_unknown_id_ignored() -> None:
     a_r, b_w = os.pipe()
     b_r, a_w = os.pipe()
@@ -283,6 +294,7 @@ async def test_cancel_same_chunk_and_unknown_id_ignored() -> None:
                 os.close(fd)
 
 
+@unix_only
 async def test_handler_calling_close_does_not_recurse_or_deadlock() -> None:
     closed_inside = asyncio.Event()
 
@@ -300,6 +312,7 @@ async def test_handler_calling_close_does_not_recurse_or_deadlock() -> None:
             await server_req
 
 
+@unix_only
 async def test_on_answered_and_filtered_wait_for_notifications() -> None:
     answered_payloads: list[bytes | None] = []
     release_b = asyncio.Event()
@@ -333,4 +346,21 @@ async def test_on_answered_and_filtered_wait_for_notifications() -> None:
         )
         release_b.set()
         assert await req == b'"yes"'
+
+
+async def test_spawned_jsonrpc_subprocess_roundtrip() -> None:
+    """Cross-platform subprocess JSON-RPC round-trip (runs on Linux, macOS, and Windows)."""
+    script = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' in msg:\n"
+        "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'result': msg.get('params')}\n"
+        "        print(json.dumps(out), flush=True)\n"
+    )
+    async with JsonRpcChannel.spawn([sys.executable, "-u", "-c", script]) as rpc:
+        res = await rpc.request("echo", b'{"platform":"ok","n":7}')
+        assert json.loads(res) == {"platform": "ok", "n": 7}
+        res_null = await rpc.request("void")
+        assert res_null == b"null"
 

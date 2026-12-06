@@ -233,7 +233,9 @@ mod tests {
 
     #[test]
     fn parses_request_notification_and_responses_zero_copy() {
-        let notif = parse_rpc_frame(br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hi"}}"#);
+        let notif = parse_rpc_frame(
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hi"}}"#,
+        );
         assert_eq!(
             notif,
             RpcFrame::Notification {
@@ -242,7 +244,9 @@ mod tests {
             }
         );
 
-        let req = parse_rpc_frame(br#"{"jsonrpc":"2.0","id":7,"method":"fs/read","params":{"path":"a.py"}}"#);
+        let req = parse_rpc_frame(
+            br#"{"jsonrpc":"2.0","id":7,"method":"fs/read","params":{"path":"a.py"}}"#,
+        );
         assert_eq!(
             req,
             RpcFrame::Request {
@@ -261,7 +265,9 @@ mod tests {
             }
         );
 
-        let err = parse_rpc_frame(br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"nope"}}"#);
+        let err = parse_rpc_frame(
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"nope"}}"#,
+        );
         assert_eq!(
             err,
             RpcFrame::ResponseErr {
@@ -331,7 +337,12 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"$/cancel_request"}"#
         );
 
-        let err = encode_rpc_error(&RpcId::Int(3), -32800, "Cancelled", Some(br#"{"why":"user"}"#));
+        let err = encode_rpc_error(
+            &RpcId::Int(3),
+            -32800,
+            "Cancelled",
+            Some(br#"{"why":"user"}"#),
+        );
         assert_eq!(
             String::from_utf8(err).unwrap(),
             r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Cancelled","data":{"why":"user"}}}"#
