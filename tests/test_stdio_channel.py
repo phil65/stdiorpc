@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -175,3 +177,96 @@ def test_windows_batch_detector() -> None:
     assert is_windows_batch_path(r"C:\npm\claude.cmd")
     assert is_windows_batch_path("foo.BAT. ")
     assert not is_windows_batch_path("/usr/bin/claude")
+
+
+async def test_end_input_half_close_reads_output_after_stdin_eof() -> None:
+    script = (
+        "import sys\n"
+        "lines = sys.stdin.read().splitlines()\n"
+        "print('{\"count\":' + str(len(lines)) + '}', flush=True)\n"
+    )
+    async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:
+        assert ch.is_writable
+        assert not ch.stdin_closed
+        ch.send_nowait(b'{"a":1}')
+        ch.send_nowait(b'{"a":2}')
+        ch.end_input()
+        assert ch.stdin_closed
+        assert not ch.is_writable
+        assert await ch.recv() == b'{"count":2}'
+
+
+async def test_on_stderr_receives_all_250_lines_without_polling_recv() -> None:
+    seen: list[str] = []
+    script = (
+        "import sys\n"
+        "for i in range(250):\n"
+        "    print(f'line-{i}', file=sys.stderr, flush=True)\n"
+    )
+    async with StdioChannel.spawn(
+        [sys.executable, "-c", script],
+        stderr_tail_lines=250,
+        on_stderr=seen.append,
+    ) as ch:
+        await ch.wait(timeout=5.0)
+        await ch.close()
+    assert len(seen) == 250
+    assert seen[0] == "line-0"
+    assert seen[-1] == "line-249"
+
+
+async def test_stderr_splits_bare_cr_and_preserves_over_64kb_lines() -> None:
+    seen: list[str] = []
+    script = (
+        "import sys\n"
+        "err = sys.stderr.buffer\n"
+        "err.write(b'progress 0\\rprogress 1\\rdone\\n')\n"
+        "for _ in range(30):\n"
+        "    err.write(b'X' * 5000)\n"
+        "err.flush()\n"
+    )
+    async with StdioChannel.spawn(
+        [sys.executable, "-c", script],
+        stderr_tail_lines=50,
+        on_stderr=seen.append,
+    ) as ch:
+        await ch.wait(timeout=5.0)
+        await ch.close()
+
+    assert seen[:3] == ["progress 0", "progress 1", "done"]
+    x_bytes = sum(len(s) for s in seen[3:])
+    assert x_bytes == 150_000
+
+
+async def test_missing_binary_raises_file_not_found_error() -> None:
+    with pytest.raises(FileNotFoundError) as exc_info:
+        StdioChannel.spawn(["/definitely/does/not/exist/stdiorpc-bin"])
+    assert exc_info.value.errno == errno.ENOENT
+
+
+async def test_wait_catches_delayed_exit_code_after_stdout_eof() -> None:
+    script = "import os, sys, time\nos.close(1)\ntime.sleep(0.45)\nsys.exit(42)\n"
+    async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:
+        assert await ch.recv() is None
+        code = await ch.wait(timeout=3.0)
+    assert code == 42
+    assert ch.returncode == 42
+
+
+async def test_signal_killed_child_reports_negative_signal() -> None:
+    ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(10)"])
+    code = await ch.close(graceful_timeout=0.05, terminate_timeout=1.0)
+    assert code == -signal.SIGTERM
+    assert ch.returncode == -signal.SIGTERM
+
+
+async def test_env_none_removes_inherited_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STDIORPC_STRIP_ME", "secret")
+    script = "import json, os; print(json.dumps({'val': os.environ.get('STDIORPC_STRIP_ME')}))"
+    async with StdioChannel.spawn(
+        [sys.executable, "-c", script],
+        env={"STDIORPC_STRIP_ME": None},
+    ) as ch:
+        frame = await ch.recv()
+    assert frame == b'{"val": null}'
+

@@ -8,6 +8,7 @@ import os
 
 import pytest
 from stdiorpc import (
+    ChannelClosedError,
     Framing,
     JsonRpcChannel,
     ProcessExitError,
@@ -205,3 +206,131 @@ async def test_process_exit_error_includes_stderr_tail() -> None:
             await rpc.request("initialize", b"{}")
         assert exc_info.value.returncode == 3
         assert "fatal: invalid API key" in exc_info.value.stderr_tail
+
+
+async def test_null_result_and_null_id_preserved() -> None:
+    async def server_handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest) and msg.method == "void":
+            return None  # responds with `"result": null`
+        return None
+
+    client, server = _pipe_pair(
+        right_kwargs={"handler": server_handler, "strict_request_ids": True}
+    )
+    async with client, server:
+        res = await client.request("void")
+        assert res == b"null"
+
+    # Also verify `"id": null` with `strict_request_ids=True` returns -32600 (not treated as notif)
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        srv = JsonRpcChannel.from_fds(
+            b_r, b_w, handler=lambda m: b"null", strict_request_ids=True
+        )
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            os.write(a_w, b'{"jsonrpc":"2.0","id":null,"method":"ping"}\n')
+            await asyncio.sleep(0.05)
+            resp = json.loads(os.read(a_r, 4096).decode().strip())
+            assert resp["error"]["code"] == -32600
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+async def test_cancel_same_chunk_and_unknown_id_ignored() -> None:
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+
+    async def handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest):
+            if msg.method == "queued":
+                await asyncio.sleep(5)
+                return b'"done"'
+            if msg.method == "later":
+                return b'"ok"'
+        return None
+
+    try:
+        srv = JsonRpcChannel.from_fds(b_r, b_w, handler=handler)
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            # Same-chunk request + cancel for id 10, PLUS premature cancel for unknown id 99
+            os.write(
+                a_w,
+                b'{"jsonrpc":"2.0","id":10,"method":"queued"}\n'
+                b'{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":10}}\n'
+                b'{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":99}}\n',
+            )
+            await asyncio.sleep(0.05)
+            # Now send id 99 later — it must NOT be cancelled by the earlier unknown-id cancel
+            os.write(a_w, b'{"jsonrpc":"2.0","id":99,"method":"later"}\n')
+            await asyncio.sleep(0.05)
+
+            raw = os.read(a_r, 4096).decode().strip().splitlines()
+            by_id = {json.loads(line)["id"]: json.loads(line) for line in raw}
+            assert by_id[10]["error"]["code"] == -32800
+            assert by_id[99]["result"] == "ok"
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+async def test_handler_calling_close_does_not_recurse_or_deadlock() -> None:
+    closed_inside = asyncio.Event()
+
+    async def server_handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest) and msg.method == "shutdown":
+            await server.close()
+            closed_inside.set()
+        return None
+
+    client, server = _pipe_pair(right_kwargs={"handler": server_handler})
+    async with client, server:
+        server_req = asyncio.create_task(client.request("shutdown"))
+        await asyncio.wait_for(closed_inside.wait(), timeout=2.0)
+        with pytest.raises(ChannelClosedError):
+            await server_req
+
+
+async def test_on_answered_and_filtered_wait_for_notifications() -> None:
+    answered_payloads: list[bytes | None] = []
+    release_b = asyncio.Event()
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        if isinstance(msg, RpcNotification) and msg.method == "slow":
+            await release_b.wait()
+
+    async def server_handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest) and msg.method == "go":
+            server.notify("fast", b"1")
+            server.notify("slow", b"2")
+            return b'"yes"'
+        return None
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": server_handler},
+    )
+    async with client, server:
+        req = asyncio.create_task(
+            client.request("go", on_answered=lambda res, _err: answered_payloads.append(res))
+        )
+        await asyncio.sleep(0.03)
+        # on_answered fired immediately on wire read, while request still waits for "slow"
+        assert answered_payloads == [b'"yes"']
+        assert not req.done()
+        # Filtered wait for "fast" returns immediately without blocking on "slow"
+        await asyncio.wait_for(
+            client.wait_for_notifications(select=lambda m, _p: m == "fast"), timeout=1.0
+        )
+        release_b.set()
+        assert await req == b'"yes"'
+

@@ -42,17 +42,24 @@ pub enum RpcFrame {
     Invalid(Vec<u8>),
 }
 
+fn deserialize_present_raw<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <&'de RawValue>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct RawEnvelope<'a> {
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     id: Option<&'a RawValue>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     method: Option<&'a RawValue>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     params: Option<&'a RawValue>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     result: Option<&'a RawValue>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     error: Option<&'a RawValue>,
 }
 
@@ -284,6 +291,29 @@ mod tests {
         assert_eq!(
             parse_rpc_frame(br#"{"jsonrpc":"2.0","id":5,"method":123}"#),
             RpcFrame::InvalidMethodRequest { id: RpcId::Int(5) }
+        );
+    }
+
+    #[test]
+    fn preserves_explicit_json_null_for_result_id_and_method() {
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":1,"result":null}"#),
+            RpcFrame::ResponseOk {
+                id: RpcId::Int(1),
+                result: b"null".to_vec(),
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#),
+            RpcFrame::Request {
+                id: RpcId::Null,
+                method: "ping".into(),
+                params: None,
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":2,"method":null}"#),
+            RpcFrame::InvalidMethodRequest { id: RpcId::Int(2) }
         );
     }
 

@@ -1,19 +1,23 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::framing::{
     DEFAULT_MAX_FRAME_BYTES, DecodedSlice, FrameDecoder, Framing, SkipReason, encode_frame_into,
 };
 use crate::process::{SpawnConfig, spawn_child};
 use crate::recorder::WireRecorder;
-use crate::rpc::{RpcFrame, RpcId, encode_rpc_error, encode_rpc_notification, encode_rpc_request, encode_rpc_response, parse_rpc_frame};
+use crate::rpc::{
+    RpcFrame, RpcId, encode_rpc_error, encode_rpc_notification, encode_rpc_request,
+    encode_rpc_response, parse_rpc_frame,
+};
 
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const WRITE_BATCH_TARGET: usize = 256 * 1024;
@@ -21,11 +25,19 @@ const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+fn exit_status_code(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.code().or_else(|| status.signal().map(|sig| -sig))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code()
+    }
+}
+
 /// Dedicated single-threaded Tokio reactor shared by all channels in the process.
-///
-/// One thread keeps memory minimal (~2 MB), gives lock-free epoll/kqueue/IOCP multiplexing across
-/// dozens of concurrent subprocesses, and ensures Linux `PR_SET_PDEATHSIG` tracks the host process
-/// rather than a short-lived worker thread.
 pub fn io_runtime() -> &'static tokio::runtime::Handle {
     static HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
     HANDLE.get_or_init(|| {
@@ -76,17 +88,19 @@ impl Default for ChannelConfig {
 }
 
 #[derive(Debug, Clone)]
-pub enum ChannelEvent {
-    Frame(Vec<u8>),
-    Rpc(RpcFrame),
+pub enum ControlEvent {
     Stderr(String),
     Skipped {
         reason: SkipReason,
         preview: Vec<u8>,
     },
-    Eof {
-        returncode: Option<i32>,
-    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ChannelEvent {
+    Frame(Vec<u8>),
+    Rpc(RpcFrame),
+    Eof { returncode: Option<i32> },
 }
 
 impl ChannelEvent {
@@ -105,8 +119,6 @@ impl ChannelEvent {
                 RpcFrame::Invalid(b) => b.len(),
                 RpcFrame::InvalidMethodRequest { .. } | RpcFrame::Batch => 16,
             },
-            Self::Stderr(s) => s.len(),
-            Self::Skipped { preview, .. } => preview.len(),
             Self::Eof { .. } => 8,
         }
     }
@@ -213,6 +225,16 @@ impl OutgoingQueue {
         self.notify.notify_one();
     }
 
+    fn is_writable(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.closed && st.error.is_none()
+    }
+
+    fn is_closed(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.closed || st.error.is_some()
+    }
+
     fn fail_all(&self, msg: String) {
         let mut st = self.state.lock().unwrap();
         if st.error.is_none() {
@@ -231,8 +253,10 @@ impl OutgoingQueue {
 
 struct IncomingState {
     events: VecDeque<ChannelEvent>,
+    control: VecDeque<ControlEvent>,
     buffered_bytes: usize,
-    notified: bool,
+    data_notified: bool,
+    control_notified: bool,
     eof: bool,
     waker: Option<WakeCallback>,
 }
@@ -240,6 +264,7 @@ struct IncomingState {
 struct IncomingQueue {
     state: Mutex<IncomingState>,
     space_notify: Notify,
+    discard_data: AtomicBool,
     max_frames: usize,
     max_bytes: usize,
 }
@@ -249,31 +274,62 @@ impl IncomingQueue {
         Self {
             state: Mutex::new(IncomingState {
                 events: VecDeque::with_capacity(64),
+                control: VecDeque::with_capacity(16),
                 buffered_bytes: 0,
-                notified: false,
+                data_notified: false,
+                control_notified: false,
                 eof: false,
                 waker,
             }),
             space_notify: Notify::new(),
+            discard_data: AtomicBool::new(false),
             max_frames: max_frames.max(16),
             max_bytes: max_bytes.max(64 * 1024),
         }
     }
 
+    fn set_discard_data(&self) {
+        self.discard_data.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.events.retain(|e| matches!(e, ChannelEvent::Eof { .. }));
+            st.buffered_bytes = 0;
+        }
+        self.space_notify.notify_waiters();
+    }
+
+    fn is_discarding(&self) -> bool {
+        self.discard_data.load(Ordering::Acquire)
+    }
+
     fn set_waker(&self, waker: Option<WakeCallback>) {
-        let mut st = self.state.lock().unwrap();
-        st.waker = waker;
-        if !st.events.is_empty() && !st.notified {
-            st.notified = true;
-            if let Some(cb) = st.waker.clone() {
-                drop(st);
-                cb();
+        let cb = {
+            let mut st = self.state.lock().unwrap();
+            st.waker = waker;
+            let need_wake = (!st.events.is_empty() && !st.data_notified)
+                || (!st.control.is_empty() && !st.control_notified);
+            if need_wake {
+                if !st.events.is_empty() {
+                    st.data_notified = true;
+                }
+                if !st.control.is_empty() {
+                    st.control_notified = true;
+                }
+                st.waker.clone()
+            } else {
+                None
             }
+        };
+        if let Some(cb) = cb {
+            cb();
         }
     }
 
     async fn wait_for_space(&self) {
         loop {
+            if self.is_discarding() {
+                return;
+            }
             let notified = self.space_notify.notified();
             {
                 let st = self.state.lock().unwrap();
@@ -285,20 +341,24 @@ impl IncomingQueue {
         }
     }
 
-    fn push_many(&self, items: impl IntoIterator<Item = ChannelEvent>) {
+    fn push_data(&self, items: impl IntoIterator<Item = ChannelEvent>) {
+        let discarding = self.is_discarding();
         let waker_to_call = {
             let mut st = self.state.lock().unwrap();
             let mut pushed = false;
             for ev in items {
-                if matches!(ev, ChannelEvent::Eof { .. }) {
+                let is_eof = matches!(ev, ChannelEvent::Eof { .. });
+                if is_eof {
                     st.eof = true;
+                } else if discarding {
+                    continue;
                 }
                 st.buffered_bytes += ev.approx_bytes();
                 st.events.push_back(ev);
                 pushed = true;
             }
-            if pushed && !st.notified {
-                st.notified = true;
+            if pushed && !st.data_notified {
+                st.data_notified = true;
                 st.waker.clone()
             } else {
                 None
@@ -307,6 +367,32 @@ impl IncomingQueue {
         if let Some(cb) = waker_to_call {
             cb();
         }
+    }
+
+    fn push_control(&self, items: impl IntoIterator<Item = ControlEvent>) {
+        let waker_to_call = {
+            let mut st = self.state.lock().unwrap();
+            let mut pushed = false;
+            for ev in items {
+                st.control.push_back(ev);
+                pushed = true;
+            }
+            if pushed && !st.control_notified {
+                st.control_notified = true;
+                st.waker.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = waker_to_call {
+            cb();
+        }
+    }
+
+    fn drain_control(&self) -> Vec<ControlEvent> {
+        let mut st = self.state.lock().unwrap();
+        st.control_notified = false;
+        st.control.drain(..).collect()
     }
 
     fn drain_batch(&self, max_items: usize) -> (Vec<ChannelEvent>, bool) {
@@ -323,7 +409,7 @@ impl IncomingQueue {
             }
             let has_more = !st.events.is_empty();
             if !has_more {
-                st.notified = false;
+                st.data_notified = false;
             }
             (out, has_more, take > 0)
         };
@@ -340,6 +426,7 @@ impl IncomingQueue {
 
 struct CloseRequest {
     flush_timeout: Duration,
+    graceful_timeout: Duration,
     terminate_timeout: Duration,
     done: oneshot::Sender<Option<i32>>,
 }
@@ -355,6 +442,7 @@ pub struct StdioChannelCore {
     recorder: Option<Arc<WireRecorder>>,
     pid: Option<u32>,
     returncode: Arc<AtomicI32>,
+    exit_rx: watch::Receiver<Option<Option<i32>>>,
     closed: Arc<AtomicBool>,
     close_tx: Mutex<Option<oneshot::Sender<CloseRequest>>>,
 }
@@ -400,6 +488,7 @@ impl StdioChannelCore {
             let stats = Arc::new(AtomicStats::default());
             let returncode = Arc::new(AtomicI32::new(NO_RETURNCODE));
             let closed = Arc::new(AtomicBool::new(false));
+            let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
             let writer_handle = tokio::spawn(run_writer(
@@ -429,26 +518,46 @@ impl StdioChannelCore {
                 Some(eof_tx),
             ));
 
-            // Lifecycle coordinator: handles graceful shutdown or natural child exit.
             let incoming_lc = incoming.clone();
             let outgoing_lc = outgoing.clone();
             let returncode_lc = returncode.clone();
             let closed_lc = closed.clone();
             let rec_lc = rec_clone.clone();
             tokio::spawn(async move {
+                let mut stderr_handle = Some(stderr_handle);
+                let mut reader_handle = Some(reader_handle);
+                let mut writer_handle = Some(writer_handle);
+                let mut child_exited = false;
+                let mut exit_code: Option<i32> = None;
+
+                let finish_exit = |code: Option<i32>,
+                                   rc: &AtomicI32,
+                                   tx: &watch::Sender<Option<Option<i32>>>| {
+                    if let Some(c) = code {
+                        rc.store(c, Ordering::Release);
+                    }
+                    let _ = tx.send(Some(code));
+                };
+
                 tokio::select! {
                     req = &mut close_rx => {
                         closed_lc.store(true, Ordering::Release);
-                        let (flush_timeout, terminate_timeout, done_tx) = match req {
-                            Ok(r) => (r.flush_timeout, r.terminate_timeout, Some(r.done)),
-                            Err(_) => (Duration::from_millis(200), Duration::from_secs(1), None),
+                        incoming_lc.set_discard_data();
+                        let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
+                            Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
+                            Err(_) => (
+                                Duration::from_millis(200),
+                                Duration::from_millis(500),
+                                Duration::from_secs(1),
+                                None,
+                            ),
                         };
                         outgoing_lc.mark_closing();
-                        let _ = tokio::time::timeout(flush_timeout, writer_handle).await;
+                        if let Some(wh) = writer_handle.take() {
+                            let _ = tokio::time::timeout(flush_timeout, wh).await;
+                        }
 
-                        // Wait briefly for child to exit on stdin EOF before escalating signals.
-                        let half = (terminate_timeout / 2).max(Duration::from_millis(50));
-                        let status = match tokio::time::timeout(half, managed.child.wait()).await {
+                        let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
                             Ok(Ok(s)) => Some(s),
                             _ => {
                                 managed.terminate_graceful();
@@ -461,60 +570,106 @@ impl StdioChannelCore {
                                 }
                             }
                         };
-                        let code = status.and_then(|s| s.code());
-                        if let Some(c) = code {
-                            returncode_lc.store(c, Ordering::Release);
+                        exit_code = status.and_then(exit_status_code);
+                        finish_exit(exit_code, &returncode_lc, &exit_tx);
+                        if let Some(sh) = stderr_handle.take() {
+                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                         }
-                        let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
-                        reader_handle.abort();
+                        if let Some(rh) = reader_handle.take() {
+                            rh.abort();
+                        }
                         if let Some(r) = &rec_lc {
                             r.flush();
                         }
-                        incoming_lc.push_many([ChannelEvent::Eof { returncode: code }]);
+                        incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
                         if let Some(tx) = done_tx {
-                            let _ = tx.send(code);
+                            let _ = tx.send(exit_code);
                         }
                     }
                     _ = eof_rx => {
-                        // Stdout hit EOF naturally: wait briefly for child exit + stderr flush so
-                        // `returncode` and `stderr_tail` are populated when Python observes EOF.
-                        let status = match tokio::time::timeout(Duration::from_millis(300), managed.child.wait()).await {
-                            Ok(Ok(s)) => Some(s),
-                            _ => managed.child.try_wait().ok().flatten(),
-                        };
-                        let code = status.and_then(|s| s.code());
-                        if let Some(c) = code {
-                            returncode_lc.store(c, Ordering::Release);
+                        // Stdout hit EOF naturally. Wait briefly for quick exit + stderr drain.
+                        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(300), managed.child.wait()).await {
+                            child_exited = true;
+                            exit_code = exit_status_code(s);
+                            finish_exit(exit_code, &returncode_lc, &exit_tx);
+                        } else if let Ok(Some(s)) = managed.child.try_wait() {
+                            child_exited = true;
+                            exit_code = exit_status_code(s);
+                            finish_exit(exit_code, &returncode_lc, &exit_tx);
                         }
-                        let _ = tokio::time::timeout(Duration::from_millis(200), stderr_handle).await;
+                        if child_exited && let Some(sh) = stderr_handle.take() {
+                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                        }
                         if let Some(r) = &rec_lc {
                             r.flush();
                         }
-                        incoming_lc.push_many([ChannelEvent::Eof { returncode: code }]);
+                        incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
 
-                        // Still wait for explicit close() if child stayed alive after closing stdout.
-                        if let Ok(req) = close_rx.await {
-                            closed_lc.store(true, Ordering::Release);
-                            outgoing_lc.mark_closing();
-                            let _ = tokio::time::timeout(req.flush_timeout, writer_handle).await;
-                            let final_code = if returncode_lc.load(Ordering::Acquire) != NO_RETURNCODE {
-                                Some(returncode_lc.load(Ordering::Acquire))
-                            } else {
-                                managed.terminate_graceful();
-                                let st = match tokio::time::timeout(req.terminate_timeout, managed.child.wait()).await {
-                                    Ok(Ok(s)) => Some(s),
-                                    _ => {
-                                        managed.force_kill();
-                                        managed.child.wait().await.ok()
+                        // Keep watching both child exit (for `wait()`) and explicit `close()`.
+                        loop {
+                            if child_exited {
+                                if let Ok(req) = close_rx.await {
+                                    closed_lc.store(true, Ordering::Release);
+                                    outgoing_lc.mark_closing();
+                                    if let Some(wh) = writer_handle.take() {
+                                        let _ = tokio::time::timeout(req.flush_timeout, wh).await;
                                     }
-                                };
-                                let c = st.and_then(|s| s.code());
-                                if let Some(val) = c {
-                                    returncode_lc.store(val, Ordering::Release);
+                                    if let Some(sh) = stderr_handle.take() {
+                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                    }
+                                    let _ = req.done.send(exit_code);
                                 }
-                                c
-                            };
-                            let _ = req.done.send(final_code);
+                                break;
+                            }
+
+                            tokio::select! {
+                                res = managed.child.wait() => {
+                                    child_exited = true;
+                                    exit_code = res.ok().and_then(exit_status_code);
+                                    if let Some(sh) = stderr_handle.take() {
+                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                    }
+                                    finish_exit(exit_code, &returncode_lc, &exit_tx);
+                                }
+                                req = &mut close_rx => {
+                                    closed_lc.store(true, Ordering::Release);
+                                    outgoing_lc.mark_closing();
+                                    let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
+                                        Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
+                                        Err(_) => (
+                                            Duration::from_millis(200),
+                                            Duration::from_millis(200),
+                                            Duration::from_secs(1),
+                                            None,
+                                        ),
+                                    };
+                                    if let Some(wh) = writer_handle.take() {
+                                        let _ = tokio::time::timeout(flush_timeout, wh).await;
+                                    }
+                                    let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
+                                        Ok(Ok(s)) => Some(s),
+                                        _ => {
+                                            managed.terminate_graceful();
+                                            match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
+                                                Ok(Ok(s)) => Some(s),
+                                                _ => {
+                                                    managed.force_kill();
+                                                    managed.child.wait().await.ok()
+                                                }
+                                            }
+                                        }
+                                    };
+                                    exit_code = status.and_then(exit_status_code);
+                                    if let Some(sh) = stderr_handle.take() {
+                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                    }
+                                    finish_exit(exit_code, &returncode_lc, &exit_tx);
+                                    if let Some(tx) = done_tx {
+                                        let _ = tx.send(exit_code);
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -529,6 +684,7 @@ impl StdioChannelCore {
                 recorder: rec_clone,
                 pid,
                 returncode,
+                exit_rx,
                 closed,
                 close_tx: Mutex::new(Some(close_tx)),
             };
@@ -549,10 +705,35 @@ impl StdioChannelCore {
         channel_cfg: ChannelConfig,
         waker: Option<WakeCallback>,
     ) -> Result<Self, ChannelError> {
-        use std::os::fd::FromRawFd;
+        Self::from_raw_fds_impl(read_fd, write_fd, true, channel_cfg, waker)
+    }
 
-        // Dup both fds so closing this channel never unexpectedly closes caller-owned descriptors
-        // unless the caller closes their original fds themselves.
+    /// Attaches to this process's own stdin/stdout without mutating `O_NONBLOCK` on shared fds
+    /// and without touching Python's `sys.stdin.buffer`.
+    #[cfg(unix)]
+    pub fn from_own_stdio(
+        channel_cfg: ChannelConfig,
+        waker: Option<WakeCallback>,
+    ) -> Result<Self, ChannelError> {
+        Self::from_raw_fds_impl(
+            libc::STDIN_FILENO,
+            libc::STDOUT_FILENO,
+            false,
+            channel_cfg,
+            waker,
+        )
+    }
+
+    #[cfg(unix)]
+    fn from_raw_fds_impl(
+        read_fd: std::os::fd::RawFd,
+        write_fd: std::os::fd::RawFd,
+        allow_nonblocking_fifo: bool,
+        channel_cfg: ChannelConfig,
+        waker: Option<WakeCallback>,
+    ) -> Result<Self, ChannelError> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
         let dup_r = unsafe { libc::dup(read_fd) };
         if dup_r < 0 {
             return Err(ChannelError::Io(io::Error::last_os_error()));
@@ -565,34 +746,13 @@ impl StdioChannelCore {
         let owned_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_r) };
         let owned_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_w) };
 
-        Self::from_owned_unix_fds(owned_r, owned_w, channel_cfg, waker)
-    }
-
-    /// Attaches to this process's own stdin/stdout without touching Python's `sys.stdin.buffer`.
-    #[cfg(unix)]
-    pub fn from_own_stdio(
-        channel_cfg: ChannelConfig,
-        waker: Option<WakeCallback>,
-    ) -> Result<Self, ChannelError> {
-        Self::from_raw_fds(libc::STDIN_FILENO, libc::STDOUT_FILENO, channel_cfg, waker)
-    }
-
-    #[cfg(unix)]
-    fn from_owned_unix_fds(
-        read_fd: std::os::fd::OwnedFd,
-        write_fd: std::os::fd::OwnedFd,
-        channel_cfg: ChannelConfig,
-        waker: Option<WakeCallback>,
-    ) -> Result<Self, ChannelError> {
-        use std::os::fd::AsRawFd;
-
         let recorder = match &channel_cfg.record_path {
             Some(path) => Some(Arc::new(WireRecorder::open(path).map_err(ChannelError::Io)?)),
             None => None,
         };
 
-        let read_is_fifo = is_fifo_fd(read_fd.as_raw_fd());
-        let write_is_fifo = is_fifo_fd(write_fd.as_raw_fd());
+        let read_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_r.as_raw_fd());
+        let write_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_w.as_raw_fd());
 
         let rt = io_runtime();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
@@ -610,14 +770,15 @@ impl StdioChannelCore {
             let stats = Arc::new(AtomicStats::default());
             let returncode = Arc::new(AtomicI32::new(NO_RETURNCODE));
             let closed = Arc::new(AtomicBool::new(false));
+            let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
             let writer_handle = if write_is_fifo {
-                if let Err(e) = set_nonblocking(write_fd.as_raw_fd()) {
+                if let Err(e) = set_nonblocking(owned_w.as_raw_fd()) {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
-                match tokio::net::unix::pipe::Sender::from_owned_fd(write_fd) {
+                match tokio::net::unix::pipe::Sender::from_owned_fd(owned_w) {
                     Ok(sender) => tokio::spawn(run_writer(
                         sender,
                         outgoing.clone(),
@@ -630,7 +791,7 @@ impl StdioChannelCore {
                     }
                 }
             } else {
-                let file = tokio::fs::File::from_std(std::fs::File::from(write_fd));
+                let file = tokio::fs::File::from_std(std::fs::File::from(owned_w));
                 tokio::spawn(run_writer(
                     file,
                     outgoing.clone(),
@@ -641,11 +802,11 @@ impl StdioChannelCore {
 
             let (eof_tx, eof_rx) = oneshot::channel::<()>();
             let reader_handle = if read_is_fifo {
-                if let Err(e) = set_nonblocking(read_fd.as_raw_fd()) {
+                if let Err(e) = set_nonblocking(owned_r.as_raw_fd()) {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
-                match tokio::net::unix::pipe::Receiver::from_owned_fd(read_fd) {
+                match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_r) {
                     Ok(receiver) => tokio::spawn(run_reader(
                         receiver,
                         cfg_clone.clone(),
@@ -660,15 +821,20 @@ impl StdioChannelCore {
                     }
                 }
             } else {
-                let file = tokio::fs::File::from_std(std::fs::File::from(read_fd));
-                tokio::spawn(run_reader(
-                    file,
-                    cfg_clone.clone(),
-                    incoming.clone(),
-                    stats.clone(),
-                    rec_clone.clone(),
-                    Some(eof_tx),
-                ))
+                // Blocking fd read on a dedicated daemon thread avoids blocking Tokio's pool
+                // and avoids setting O_NONBLOCK on shared stdio descriptors.
+                let std_file = std::fs::File::from(owned_r);
+                let cfg_r = cfg_clone.clone();
+                let inc_r = incoming.clone();
+                let stats_r = stats.clone();
+                let rec_r = rec_clone.clone();
+                tokio::spawn(async move {
+                    let _ = std::thread::Builder::new()
+                        .name("stdiorpc-fd-in".into())
+                        .spawn(move || {
+                            run_blocking_reader(std_file, cfg_r, inc_r, stats_r, rec_r, eof_tx);
+                        });
+                })
             };
 
             let incoming_lc = incoming.clone();
@@ -679,6 +845,7 @@ impl StdioChannelCore {
                 tokio::select! {
                     req = &mut close_rx => {
                         closed_lc.store(true, Ordering::Release);
+                        incoming_lc.set_discard_data();
                         let (flush_timeout, done_tx) = match req {
                             Ok(r) => (r.flush_timeout, Some(r.done)),
                             Err(_) => (Duration::from_millis(200), None),
@@ -689,7 +856,8 @@ impl StdioChannelCore {
                         if let Some(r) = &rec_lc {
                             r.flush();
                         }
-                        incoming_lc.push_many([ChannelEvent::Eof { returncode: None }]);
+                        let _ = exit_tx.send(Some(None));
+                        incoming_lc.push_data([ChannelEvent::Eof { returncode: None }]);
                         if let Some(tx) = done_tx {
                             let _ = tx.send(None);
                         }
@@ -698,7 +866,8 @@ impl StdioChannelCore {
                         if let Some(r) = &rec_lc {
                             r.flush();
                         }
-                        incoming_lc.push_many([ChannelEvent::Eof { returncode: None }]);
+                        let _ = exit_tx.send(Some(None));
+                        incoming_lc.push_data([ChannelEvent::Eof { returncode: None }]);
                         if let Ok(req) = close_rx.await {
                             closed_lc.store(true, Ordering::Release);
                             outgoing_lc.mark_closing();
@@ -718,6 +887,7 @@ impl StdioChannelCore {
                 recorder: rec_clone,
                 pid: None,
                 returncode,
+                exit_rx,
                 closed,
                 close_tx: Mutex::new(Some(close_tx)),
             };
@@ -734,7 +904,20 @@ impl StdioChannelCore {
         self.incoming.set_waker(waker);
     }
 
-    /// Frames `payload` and enqueues it atomically for coalesced writing.
+    /// Half-closes stdin (flushes queued writes and closes the write pipe) while keeping
+    /// stdout/stderr reading active.
+    pub fn close_stdin(&self) {
+        self.outgoing.mark_closing();
+    }
+
+    pub fn is_writable(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.outgoing.is_writable()
+    }
+
+    pub fn stdin_closed(&self) -> bool {
+        self.outgoing.is_closed()
+    }
+
     pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
         if let Some(rec) = &self.recorder {
             rec.record("out", payload);
@@ -780,13 +963,17 @@ impl StdioChannelCore {
         self.send_nowait(&payload)
     }
 
-    /// Drains up to `max_items` ready events in a single lock acquisition.
+    /// Drains all pending control events (`Stderr`, `Skipped`) independently of data backpressure.
+    pub fn drain_control(&self) -> Vec<ControlEvent> {
+        self.incoming.drain_control()
+    }
+
+    /// Drains up to `max_items` ready data/EOF events in a single lock acquisition.
     /// Returns `(events, has_more)`.
     pub fn drain_batch(&self, max_items: usize) -> (Vec<ChannelEvent>, bool) {
         self.incoming.drain_batch(max_items)
     }
 
-    /// Blocks until all frames queued before this call have been written to the OS pipe.
     pub fn flush_blocking(&self, timeout: Duration) -> Result<(), ChannelError> {
         let rx = self.outgoing.push_flush()?;
         let (tx_done, rx_done) = std::sync::mpsc::channel();
@@ -804,7 +991,6 @@ impl StdioChannelCore {
             .unwrap_or_else(|_| Err(ChannelError::Closed("Flush cancelled".into())))
     }
 
-    /// Registers a non-blocking flush callback invoked on the Tokio thread once flushed.
     pub fn flush_with_callback(
         &self,
         timeout: Duration,
@@ -822,10 +1008,43 @@ impl StdioChannelCore {
         Ok(())
     }
 
-    /// Closes the channel gracefully (flush -> close stdin -> SIGTERM -> SIGKILL), returning exit code.
+    /// Waits for the child process to exit (without sending SIGTERM) and invokes `callback`.
+    pub fn wait_with_callback(
+        &self,
+        timeout: Option<Duration>,
+        callback: Box<dyn FnOnce(Result<Option<i32>, String>) + Send>,
+    ) {
+        let mut rx = self.exit_rx.clone();
+        if let Some(code) = *rx.borrow() {
+            callback(Ok(code));
+            return;
+        }
+        io_runtime().spawn(async move {
+            let fut = async {
+                loop {
+                    if let Some(code) = *rx.borrow() {
+                        return Ok(code);
+                    }
+                    if rx.changed().await.is_err() {
+                        return Ok(None);
+                    }
+                }
+            };
+            let res = match timeout {
+                Some(dur) => match tokio::time::timeout(dur, fut).await {
+                    Ok(inner) => inner,
+                    Err(_) => Err("Timed out waiting for process exit".into()),
+                },
+                None => fut.await,
+            };
+            callback(res);
+        });
+    }
+
     pub fn close_blocking(
         &self,
         flush_timeout: Duration,
+        graceful_timeout: Duration,
         terminate_timeout: Duration,
     ) -> Option<i32> {
         let tx = self.close_tx.lock().unwrap().take();
@@ -835,6 +1054,7 @@ impl StdioChannelCore {
         let (done_tx, done_rx) = oneshot::channel();
         let req = CloseRequest {
             flush_timeout,
+            graceful_timeout,
             terminate_timeout,
             done: done_tx,
         };
@@ -849,10 +1069,10 @@ impl StdioChannelCore {
         sync_rx.recv().ok().flatten()
     }
 
-    /// Initiates close asynchronously and invokes `callback(returncode)` when teardown completes.
     pub fn close_with_callback(
         &self,
         flush_timeout: Duration,
+        graceful_timeout: Duration,
         terminate_timeout: Duration,
         callback: Box<dyn FnOnce(Option<i32>) + Send>,
     ) {
@@ -864,6 +1084,7 @@ impl StdioChannelCore {
         let (done_tx, done_rx) = oneshot::channel();
         let req = CloseRequest {
             flush_timeout,
+            graceful_timeout,
             terminate_timeout,
             done: done_tx,
         };
@@ -908,11 +1129,11 @@ impl StdioChannelCore {
 
 impl Drop for StdioChannelCore {
     fn drop(&mut self) {
-        // Trigger non-blocking background cleanup if Python GC collects an unclosed channel.
         if let Some(tx) = self.close_tx.lock().unwrap().take() {
             let (done_tx, _done_rx) = oneshot::channel();
             let _ = tx.send(CloseRequest {
                 flush_timeout: Duration::from_millis(100),
+                graceful_timeout: Duration::from_millis(100),
                 terminate_timeout: Duration::from_millis(500),
                 done: done_tx,
             });
@@ -1013,7 +1234,6 @@ async fn run_reader<R: AsyncRead + Unpin>(
     recorder: Option<Arc<WireRecorder>>,
     eof_tx: Option<oneshot::Sender<()>>,
 ) {
-    // In `rpc_mode`, `parse_rpc_frame` validates JSON in one pass, so skip redundant validation in FrameDecoder.
     let mut decoder = FrameDecoder::with_options(
         cfg.framing,
         cfg.max_frame_bytes,
@@ -1021,7 +1241,8 @@ async fn run_reader<R: AsyncRead + Unpin>(
         cfg.skip_non_json && !cfg.rpc_mode,
     );
     let mut read_buf = vec![0u8; READ_CHUNK_SIZE];
-    let mut events = Vec::with_capacity(64);
+    let mut data_events = Vec::with_capacity(64);
+    let mut ctrl_events = Vec::with_capacity(8);
     let rpc_mode = cfg.rpc_mode;
 
     loop {
@@ -1034,20 +1255,46 @@ async fn run_reader<R: AsyncRead + Unpin>(
             Err(_) => break,
         };
 
+        if incoming.is_discarding() {
+            continue;
+        }
+
         stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
         decoder.push_with(&read_buf[..n], |item| {
-            handle_decoded_slice(item, rpc_mode, &stats, recorder.as_deref(), &mut events);
+            handle_decoded_slice(
+                item,
+                rpc_mode,
+                &stats,
+                recorder.as_deref(),
+                &mut data_events,
+                &mut ctrl_events,
+            );
         });
-        if !events.is_empty() {
-            incoming.push_many(events.drain(..));
+        if !ctrl_events.is_empty() {
+            incoming.push_control(ctrl_events.drain(..));
+        }
+        if !data_events.is_empty() {
+            incoming.push_data(data_events.drain(..));
         }
     }
 
-    decoder.finish_with(|item| {
-        handle_decoded_slice(item, rpc_mode, &stats, recorder.as_deref(), &mut events);
-    });
-    if !events.is_empty() {
-        incoming.push_many(events.drain(..));
+    if !incoming.is_discarding() {
+        decoder.finish_with(|item| {
+            handle_decoded_slice(
+                item,
+                rpc_mode,
+                &stats,
+                recorder.as_deref(),
+                &mut data_events,
+                &mut ctrl_events,
+            );
+        });
+        if !ctrl_events.is_empty() {
+            incoming.push_control(ctrl_events.drain(..));
+        }
+        if !data_events.is_empty() {
+            incoming.push_data(data_events.drain(..));
+        }
     }
 
     if let Some(tx) = eof_tx {
@@ -1055,12 +1302,85 @@ async fn run_reader<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(unix)]
+fn run_blocking_reader(
+    mut file: std::fs::File,
+    cfg: ChannelConfig,
+    incoming: Arc<IncomingQueue>,
+    stats: Arc<AtomicStats>,
+    recorder: Option<Arc<WireRecorder>>,
+    eof_tx: oneshot::Sender<()>,
+) {
+    use std::io::Read;
+
+    let mut decoder = FrameDecoder::with_options(
+        cfg.framing,
+        cfg.max_frame_bytes,
+        cfg.skip_non_json,
+        cfg.skip_non_json && !cfg.rpc_mode,
+    );
+    let mut read_buf = vec![0u8; READ_CHUNK_SIZE];
+    let mut data_events = Vec::with_capacity(64);
+    let mut ctrl_events = Vec::with_capacity(8);
+    let rpc_mode = cfg.rpc_mode;
+
+    loop {
+        let n = match file.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if incoming.is_discarding() {
+            continue;
+        }
+        stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+        decoder.push_with(&read_buf[..n], |item| {
+            handle_decoded_slice(
+                item,
+                rpc_mode,
+                &stats,
+                recorder.as_deref(),
+                &mut data_events,
+                &mut ctrl_events,
+            );
+        });
+        if !ctrl_events.is_empty() {
+            incoming.push_control(ctrl_events.drain(..));
+        }
+        if !data_events.is_empty() {
+            incoming.push_data(data_events.drain(..));
+        }
+    }
+
+    if !incoming.is_discarding() {
+        decoder.finish_with(|item| {
+            handle_decoded_slice(
+                item,
+                rpc_mode,
+                &stats,
+                recorder.as_deref(),
+                &mut data_events,
+                &mut ctrl_events,
+            );
+        });
+        if !ctrl_events.is_empty() {
+            incoming.push_control(ctrl_events.drain(..));
+        }
+        if !data_events.is_empty() {
+            incoming.push_data(data_events.drain(..));
+        }
+    }
+    let _ = eof_tx.send(());
+}
+
 fn handle_decoded_slice(
     item: DecodedSlice<'_>,
     rpc_mode: bool,
     stats: &AtomicStats,
     recorder: Option<&WireRecorder>,
-    events: &mut Vec<ChannelEvent>,
+    data_events: &mut Vec<ChannelEvent>,
+    ctrl_events: &mut Vec<ControlEvent>,
 ) {
     match item {
         DecodedSlice::Frame(bytes) => {
@@ -1070,14 +1390,14 @@ fn handle_decoded_slice(
             }
             if rpc_mode {
                 let frame = parse_rpc_frame(bytes);
-                events.push(ChannelEvent::Rpc(frame));
+                data_events.push(ChannelEvent::Rpc(frame));
             } else {
-                events.push(ChannelEvent::Frame(bytes.to_vec()));
+                data_events.push(ChannelEvent::Frame(bytes.to_vec()));
             }
         }
         DecodedSlice::Skipped { reason, preview } => {
             stats.skipped_frames.fetch_add(1, Ordering::Relaxed);
-            events.push(ChannelEvent::Skipped { reason, preview });
+            ctrl_events.push(ControlEvent::Skipped { reason, preview });
         }
     }
 }
@@ -1090,10 +1410,10 @@ async fn run_stderr_reader<R: AsyncRead + Unpin>(
 ) {
     let mut read_buf = vec![0u8; 8 * 1024];
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut last_was_cr = false;
 
     let emit_line = |raw: &[u8]| {
-        let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let text = String::from_utf8_lossy(trimmed).into_owned();
+        let text = String::from_utf8_lossy(raw).into_owned();
         if max_lines > 0 {
             let mut q = tail.lock().unwrap();
             if q.len() >= max_lines {
@@ -1102,7 +1422,7 @@ async fn run_stderr_reader<R: AsyncRead + Unpin>(
             q.push_back(text.clone());
         }
         if let Some(sink) = &event_sink {
-            sink.push_many([ChannelEvent::Stderr(text)]);
+            sink.push_control([ControlEvent::Stderr(text)]);
         }
     };
 
@@ -1115,29 +1435,60 @@ async fn run_stderr_reader<R: AsyncRead + Unpin>(
         };
 
         let mut slice = &read_buf[..n];
+        if last_was_cr {
+            last_was_cr = false;
+            if slice.first() == Some(&b'\n') {
+                slice = &slice[1..];
+            }
+        }
+
         while !slice.is_empty() {
-            if let Some(nl) = memchr::memchr(b'\n', slice) {
-                let piece = &slice[..nl];
-                if line_buf.is_empty() {
-                    emit_line(piece);
-                } else {
-                    let take = piece.len().min(MAX_STDERR_LINE_BYTES.saturating_sub(line_buf.len()));
-                    line_buf.extend_from_slice(&piece[..take]);
+            if let Some(pos) = memchr::memchr2(b'\n', b'\r', slice) {
+                let sep = slice[pos];
+                let mut piece = &slice[..pos];
+
+                // Handle lines spanning > MAX_STDERR_LINE_BYTES without dropping data
+                while !piece.is_empty() {
+                    let cap = MAX_STDERR_LINE_BYTES.saturating_sub(line_buf.len());
+                    if piece.len() <= cap {
+                        if line_buf.is_empty() {
+                            emit_line(piece);
+                        } else {
+                            line_buf.extend_from_slice(piece);
+                            emit_line(&line_buf);
+                            line_buf.clear();
+                        }
+                        piece = &[];
+                    } else {
+                        line_buf.extend_from_slice(&piece[..cap]);
+                        emit_line(&line_buf);
+                        line_buf.clear();
+                        piece = &piece[cap..];
+                    }
+                }
+                if pos == 0 {
+                    // Emit empty line if `line_buf` had partial content or explicit blank line
                     emit_line(&line_buf);
                     line_buf.clear();
                 }
-                slice = &slice[nl + 1..];
-            } else {
-                let remaining_cap = MAX_STDERR_LINE_BYTES.saturating_sub(line_buf.len());
-                if remaining_cap > 0 {
-                    let take = slice.len().min(remaining_cap);
-                    line_buf.extend_from_slice(&slice[..take]);
+
+                slice = &slice[pos + 1..];
+                if sep == b'\r' {
+                    if slice.first() == Some(&b'\n') {
+                        slice = &slice[1..];
+                    } else if slice.is_empty() {
+                        last_was_cr = true;
+                    }
                 }
+            } else {
+                let cap = MAX_STDERR_LINE_BYTES.saturating_sub(line_buf.len());
+                let take = slice.len().min(cap);
+                line_buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
                 if line_buf.len() >= MAX_STDERR_LINE_BYTES {
                     emit_line(&line_buf);
                     line_buf.clear();
                 }
-                break;
             }
         }
     }

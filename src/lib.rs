@@ -3,12 +3,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pyo3::exceptions::{PyConnectionError, PyOSError, PyValueError};
+use pyo3::exceptions::{
+    PyBrokenPipeError, PyConnectionError, PyFileExistsError, PyFileNotFoundError, PyOSError,
+    PyPermissionError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use stdiorpc_core::{
-    ChannelConfig, ChannelError, ChannelEvent, DEFAULT_MAX_FRAME_BYTES, Framing, RpcFrame, RpcId,
-    SpawnConfig, StdioChannelCore, WakeCallback, is_windows_batch_path as core_is_win_batch,
+    ChannelConfig, ChannelError, ChannelEvent, ControlEvent, DEFAULT_MAX_FRAME_BYTES, Framing,
+    RpcFrame, RpcId, SpawnConfig, StdioChannelCore, WakeCallback,
+    is_windows_batch_path as core_is_win_batch,
 };
 
 const FRAMING_NDJSON: u8 = 0;
@@ -38,7 +42,20 @@ fn parse_framing(code: u8) -> PyResult<Framing> {
 fn channel_err_to_py(err: ChannelError) -> PyErr {
     match err {
         ChannelError::Closed(msg) => PyConnectionError::new_err(msg),
-        ChannelError::Io(io_err) => PyOSError::new_err(io_err),
+        ChannelError::Io(io_err) => {
+            if let Some(code) = io_err.raw_os_error() {
+                let msg = io_err.to_string();
+                match io_err.kind() {
+                    std::io::ErrorKind::NotFound => PyFileNotFoundError::new_err((code, msg)),
+                    std::io::ErrorKind::PermissionDenied => PyPermissionError::new_err((code, msg)),
+                    std::io::ErrorKind::BrokenPipe => PyBrokenPipeError::new_err((code, msg)),
+                    std::io::ErrorKind::AlreadyExists => PyFileExistsError::new_err((code, msg)),
+                    _ => PyOSError::new_err((code, msg)),
+                }
+            } else {
+                io_err.into()
+            }
+        }
     }
 }
 
@@ -80,11 +97,9 @@ fn rpc_id_to_py(py: Python<'_>, id: &RpcId) -> Py<PyAny> {
     }
 }
 
-fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
+fn control_to_py(py: Python<'_>, ev: ControlEvent) -> PyResult<Py<PyAny>> {
     match ev {
-        // Hot path for Layer 1 (`StdioChannel`): raw `bytes` with zero tuple overhead.
-        ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
-        ChannelEvent::Stderr(line) => {
+        ControlEvent::Stderr(line) => {
             let tup = PyTuple::new(
                 py,
                 [
@@ -94,7 +109,7 @@ fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
             )?;
             Ok(tup.into_any().unbind())
         }
-        ChannelEvent::Skipped { reason, preview } => {
+        ControlEvent::Skipped { reason, preview } => {
             let tup = PyTuple::new(
                 py,
                 [
@@ -105,6 +120,12 @@ fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
             )?;
             Ok(tup.into_any().unbind())
         }
+    }
+}
+
+fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
+    match ev {
+        ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
         ChannelEvent::Eof { returncode } => {
             let code_obj = match returncode {
                 Some(c) => c.into_pyobject(py)?.into_any().unbind(),
@@ -112,10 +133,7 @@ fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
             };
             let tup = PyTuple::new(
                 py,
-                [
-                    EV_EOF.into_pyobject(py)?.into_any().unbind(),
-                    code_obj,
-                ],
+                [EV_EOF.into_pyobject(py)?.into_any().unbind(), code_obj],
             )?;
             Ok(tup.into_any().unbind())
         }
@@ -235,7 +253,10 @@ impl NativeChannel {
         *,
         cwd=None,
         env=None,
+        env_remove=None,
         clear_env=false,
+        uid=None,
+        gid=None,
         framing=FRAMING_NDJSON,
         max_frame_bytes=DEFAULT_MAX_FRAME_BYTES,
         skip_non_json=true,
@@ -256,7 +277,10 @@ impl NativeChannel {
         args: Vec<String>,
         cwd: Option<String>,
         env: Option<HashMap<String, String>>,
+        env_remove: Option<Vec<String>>,
         clear_env: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
         framing: u8,
         max_frame_bytes: usize,
         skip_non_json: bool,
@@ -275,7 +299,10 @@ impl NativeChannel {
             args,
             cwd: cwd.map(PathBuf::from),
             env: env.unwrap_or_default(),
+            env_remove: env_remove.unwrap_or_default(),
             clear_env,
+            uid,
+            gid,
             kill_on_exit,
             reject_windows_batch,
         };
@@ -391,6 +418,10 @@ impl NativeChannel {
         self.inner.set_waker(wrap_waker(on_wake));
     }
 
+    fn close_stdin(&self) {
+        self.inner.close_stdin();
+    }
+
     fn send_nowait(&self, payload: &[u8]) -> PyResult<()> {
         self.inner.send_nowait(payload).map_err(channel_err_to_py)
     }
@@ -436,6 +467,15 @@ impl NativeChannel {
             .map_err(channel_err_to_py)
     }
 
+    fn drain_control<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let items = self.inner.drain_control();
+        let mut py_items = Vec::with_capacity(items.len());
+        for ev in items {
+            py_items.push(control_to_py(py, ev)?);
+        }
+        PyList::new(py, py_items)
+    }
+
     #[pyo3(signature = (max_items=64))]
     fn drain_batch<'py>(
         &self,
@@ -469,15 +509,41 @@ impl NativeChannel {
             .map_err(channel_err_to_py)
     }
 
+    #[pyo3(signature = (timeout_ms, on_done))]
+    fn wait_async(&self, timeout_ms: Option<u64>, on_done: Bound<'_, PyAny>) {
+        let cb = on_done.unbind();
+        let timeout = timeout_ms.map(Duration::from_millis);
+        self.inner.wait_with_callback(
+            timeout,
+            Box::new(move |res| {
+                Python::attach(|py| match res {
+                    Ok(code) => {
+                        let code_obj: Py<PyAny> = match code {
+                            Some(c) => c.into_pyobject(py).unwrap().into_any().unbind(),
+                            None => py.None(),
+                        };
+                        let _ = cb.call1(py, (code_obj, py.None()));
+                    }
+                    Err(msg) => {
+                        let err_obj = PyString::new(py, &msg).into_any().unbind();
+                        let _ = cb.call1(py, (py.None(), err_obj));
+                    }
+                });
+            }),
+        );
+    }
+
     fn close_async(
         &self,
         flush_timeout_ms: u64,
+        graceful_timeout_ms: u64,
         terminate_timeout_ms: u64,
         on_done: Bound<'_, PyAny>,
     ) {
         let cb = on_done.unbind();
         self.inner.close_with_callback(
             Duration::from_millis(flush_timeout_ms),
+            Duration::from_millis(graceful_timeout_ms),
             Duration::from_millis(terminate_timeout_ms),
             Box::new(move |code| {
                 Python::attach(|py| {
@@ -520,6 +586,16 @@ impl NativeChannel {
     #[getter]
     fn closed(&self) -> bool {
         self.inner.is_closed()
+    }
+
+    #[getter]
+    fn is_writable(&self) -> bool {
+        self.inner.is_writable()
+    }
+
+    #[getter]
+    fn stdin_closed(&self) -> bool {
+        self.inner.stdin_closed()
     }
 }
 

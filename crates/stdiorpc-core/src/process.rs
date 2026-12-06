@@ -10,7 +10,10 @@ pub struct SpawnConfig {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: HashMap<String, String>,
+    pub env_remove: Vec<String>,
     pub clear_env: bool,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
     pub kill_on_exit: bool,
     pub reject_windows_batch: bool,
 }
@@ -106,8 +109,21 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
     if cfg.clear_env {
         cmd.env_clear();
     }
+    for key in &cfg.env_remove {
+        cmd.env_remove(key);
+    }
     if !cfg.env.is_empty() {
         cmd.envs(&cfg.env);
+    }
+
+    #[cfg(unix)]
+    {
+        if let Some(uid) = cfg.uid {
+            cmd.uid(uid);
+        }
+        if let Some(gid) = cfg.gid {
+            cmd.gid(gid);
+        }
     }
 
     #[cfg(unix)]
