@@ -242,7 +242,11 @@ async def test_stderr_splits_bare_cr_and_preserves_over_64kb_lines() -> None:
 async def test_missing_binary_raises_file_not_found_error() -> None:
     with pytest.raises(FileNotFoundError) as exc_info:
         StdioChannel.spawn(["/definitely/does/not/exist/stdiorpc-bin"])
-    assert exc_info.value.errno == errno.ENOENT
+    if sys.platform == "win32":
+        # Win32 ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3)
+        assert exc_info.value.errno in (errno.ENOENT, 3)
+    else:
+        assert exc_info.value.errno == errno.ENOENT
 
 
 async def test_wait_catches_delayed_exit_code_after_stdout_eof() -> None:
