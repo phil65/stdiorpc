@@ -1,0 +1,34 @@
+[package]
+name = "stdiorpc-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust framed stdio transport (NDJSON + Content-Length) and zero-copy JSON-RPC 2.0 envelope engine"
+
+[dependencies]
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "sync",
+  "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"

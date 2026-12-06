@@ -1,0 +1,98 @@
+from collections.abc import Callable, Mapping
+from typing import Any
+
+FRAMING_NDJSON: int
+FRAMING_CONTENT_LENGTH: int
+
+EV_STDERR: int
+EV_SKIPPED: int
+EV_EOF: int
+
+RPC_NOTIFICATION: int
+RPC_REQUEST: int
+RPC_INVALID_ID_REQUEST: int
+RPC_INVALID_METHOD: int
+RPC_RESPONSE_OK: int
+RPC_RESPONSE_ERR: int
+RPC_BATCH: int
+RPC_INVALID: int
+
+def is_windows_batch_path(path: str) -> bool: ...
+
+class NativeChannel:
+    @staticmethod
+    def spawn(
+        program: str,
+        args: list[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        clear_env: bool = False,
+        framing: int = ...,
+        max_frame_bytes: int = ...,
+        skip_non_json: bool = True,
+        rpc_mode: bool = False,
+        stderr_tail_lines: int = 200,
+        emit_stderr_events: bool = False,
+        max_incoming_frames: int = 4096,
+        max_incoming_bytes: int = 67108864,
+        record_path: str | None = None,
+        kill_on_exit: bool = True,
+        reject_windows_batch: bool = True,
+        on_wake: Callable[[], None] | None = None,
+    ) -> NativeChannel: ...
+
+    @staticmethod
+    def from_own_stdio(
+        *,
+        framing: int = ...,
+        max_frame_bytes: int = ...,
+        skip_non_json: bool = True,
+        rpc_mode: bool = False,
+        max_incoming_frames: int = 4096,
+        max_incoming_bytes: int = 67108864,
+        record_path: str | None = None,
+        on_wake: Callable[[], None] | None = None,
+    ) -> NativeChannel: ...
+
+    @staticmethod
+    def from_raw_fds(
+        read_fd: int,
+        write_fd: int,
+        *,
+        framing: int = ...,
+        max_frame_bytes: int = ...,
+        skip_non_json: bool = True,
+        rpc_mode: bool = False,
+        max_incoming_frames: int = 4096,
+        max_incoming_bytes: int = 67108864,
+        record_path: str | None = None,
+        on_wake: Callable[[], None] | None = None,
+    ) -> NativeChannel: ...
+
+    def set_waker(self, on_wake: Callable[[], None] | None) -> None: ...
+    def send_nowait(self, payload: bytes) -> None: ...
+    def send_rpc_request(
+        self, id: int | str, method: str, params: bytes | None = None
+    ) -> None: ...
+    def send_rpc_notification(self, method: str, params: bytes | None = None) -> None: ...
+    def send_rpc_response(self, id: int | str | None, result: bytes) -> None: ...
+    def send_rpc_error(
+        self, id: int | str | None, code: int, message: str, data: bytes | None = None
+    ) -> None: ...
+    def drain_batch(self, max_items: int = 64) -> tuple[list[Any], bool]: ...
+    def flush_async(self, timeout_ms: int, on_done: Callable[[str | None], None]) -> None: ...
+    def close_async(
+        self,
+        flush_timeout_ms: int,
+        terminate_timeout_ms: int,
+        on_done: Callable[[int | None], None],
+    ) -> None: ...
+    def stderr_tail(self) -> list[str]: ...
+    def stats(self) -> tuple[int, int, int, int, int, int]: ...
+    @property
+    def pid(self) -> int | None: ...
+    @property
+    def returncode(self) -> int | None: ...
+    @property
+    def closed(self) -> bool: ...
