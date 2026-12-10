@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, TypeIs
 
 from stdiorpc._core import (
     EV_EOF,
@@ -81,7 +81,7 @@ IncomingRpcMessage = RpcRequest | RpcNotification
 RpcHandler = Callable[[IncomingRpcMessage], Awaitable[bytes | str | None] | bytes | str | None]
 
 
-def _is_valid_id(value: Any) -> bool:
+def _is_valid_id(value: object) -> TypeIs[int | str]:
     return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 

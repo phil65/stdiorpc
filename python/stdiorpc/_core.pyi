@@ -1,5 +1,23 @@
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, final
+
+__all__ = [
+    "EV_EOF",
+    "EV_SKIPPED",
+    "EV_STDERR",
+    "FRAMING_CONTENT_LENGTH",
+    "FRAMING_NDJSON",
+    "RPC_BATCH",
+    "RPC_INVALID",
+    "RPC_INVALID_ID_REQUEST",
+    "RPC_INVALID_METHOD",
+    "RPC_NOTIFICATION",
+    "RPC_REQUEST",
+    "RPC_RESPONSE_ERR",
+    "RPC_RESPONSE_OK",
+    "NativeChannel",
+    "is_windows_batch_path",
+]
 
 FRAMING_NDJSON: int
 FRAMING_CONTENT_LENGTH: int
@@ -19,6 +37,7 @@ RPC_INVALID: int
 
 def is_windows_batch_path(path: str) -> bool: ...
 
+@final
 class NativeChannel:
     @staticmethod
     def spawn(

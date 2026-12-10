@@ -61,3 +61,22 @@ jobs:
           uv sync --python ${{ matrix.python-version }} --group dev --no-install-project
           uv run --no-sync maturin develop --release
           uv run --no-sync pytest -v
+
+  stubs:
+    name: Stubs match the extension (stubtest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build extension & compare it with _core.pyi
+        run: |
+          uv python install 3.14
+          uv sync --python 3.14 --group dev --no-install-project
+          uv run --no-sync maturin develop
+          uv run --no-sync python -m mypy.stubtest stdiorpc._core
