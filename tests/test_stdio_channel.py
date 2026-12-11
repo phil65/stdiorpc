@@ -52,6 +52,30 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     assert json.loads(lines[0])["dir"] in ("in", "out")
 
 
+async def test_wire_recorder_writes_one_valid_json_line_per_frame(tmp_path: Path) -> None:
+    """Pretty-printed (multi-line) and invalid JSON must not break the JSONL tap."""
+    tap = tmp_path / "wire.jsonl"
+    pretty = json.dumps({"jsonrpc": "2.0", "method": "x", "params": {"a": 1}}, indent=2)
+    script = (
+        "import sys\n"
+        f"b = {pretty!r}.encode()\n"
+        "sys.stdout.buffer.write(b'Content-Length: %d\\r\\n\\r\\n' % len(b) + b)\n"
+        "sys.stdout.buffer.write(b'Content-Length: 9\\r\\n\\r\\n{not json')\n"
+        "sys.stdout.flush()\n"
+    )
+    async with StdioChannel.spawn(
+        [sys.executable, "-c", script], framing=Framing.CONTENT_LENGTH, record_path=tap
+    ) as ch:
+        ch.send_nowait(b'{\n  "pretty": true\n}')
+        await ch.flush()
+        frames = [frame async for frame in ch]
+    assert frames == [pretty.encode(), b"{not json"]
+
+    records = [json.loads(line) for line in tap.read_text().splitlines()]
+    assert [r["msg"] for r in records if r["dir"] == "out"] == [{"pretty": True}]
+    assert [r["msg"] for r in records if r["dir"] == "in"] == [json.loads(pretty), "{not json"]
+
+
 async def test_ndjson_skips_stray_stdout_oversized_and_bad_utf8() -> None:
     script = (
         "import sys\n"
