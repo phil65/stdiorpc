@@ -301,7 +301,12 @@ class JsonRpcChannel:
         self._drain_control()
         items, has_more = self._native.drain_batch(128)
         for item in items:
-            self._dispatch_native_event(item)
+            # One failing message must not lose the rest of the batch (or stall the queue:
+            # Rust only wakes us again once we drained it).
+            try:
+                self._dispatch_native_event(item)
+            except Exception:
+                logger.exception("JsonRpcChannel failed to dispatch an incoming message")
         if has_more and not self._closed and not self._drain_scheduled:
             self._drain_scheduled = True
             self._loop.call_soon(self._on_readable)
@@ -502,9 +507,7 @@ class JsonRpcChannel:
         current_request_id.reset(token)
 
         if not inspect.isawaitable(res):
-            result_bytes = b"null" if res is None else _to_bytes(res)
-            with contextlib.suppress(ChannelClosedError):
-                self.respond(req_id, result_bytes)
+            self._send_handler_result(req_id, req.method, res)
             return
 
         state: _InflightRequest | None = None
@@ -529,9 +532,7 @@ class JsonRpcChannel:
             else:
                 if state is not None:
                     state.responded = True
-                result_bytes = b"null" if awaited is None else _to_bytes(awaited)
-                with contextlib.suppress(ChannelClosedError):
-                    self.respond(req_id, result_bytes)
+                self._send_handler_result(req_id, req.method, awaited)
             finally:
                 current_request_id.reset(inner_token)
 
@@ -553,6 +554,23 @@ class JsonRpcChannel:
 
         task.add_done_callback(_on_done)
         self._track_task(task)
+
+    def _send_handler_result(self, req_id: RpcId | None, method: str, result: object) -> None:
+        if result is None:
+            result = b"null"
+        if not isinstance(result, bytes | bytearray | memoryview | str):
+            # `bytes(42)` would put 42 NUL bytes on the wire, `bytes(dict)` raises.
+            logger.error(
+                "JsonRpcChannel handler for %r returned %s, expected bytes, str or None",
+                method,
+                type(result).__name__,
+            )
+            self._safe_send_error(
+                req_id, -32603, f"Internal error: handler returned {type(result).__name__}"
+            )
+            return
+        with contextlib.suppress(ChannelClosedError):
+            self.respond(req_id, _to_bytes(result))
 
     def _safe_send_error(
         self,

@@ -364,3 +364,33 @@ async def test_spawned_jsonrpc_subprocess_roundtrip() -> None:
         res_null = await rpc.request("void")
         assert res_null == b"null"
 
+
+
+@unix_only
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_handler_returning_non_bytes_answers_internal_error(use_async: bool) -> None:
+    """A bad handler result must answer -32603, not drop the rest of the incoming batch."""
+
+    def result_for(msg: RpcRequest | RpcNotification) -> object:
+        if isinstance(msg, RpcRequest) and msg.method == "bad":
+            return {"not": "bytes"}
+        if isinstance(msg, RpcRequest) and msg.method == "int":
+            return 3  # bytes(3) would be three NUL bytes on the wire
+        return b'"ok"'
+
+    async def async_handler(msg: RpcRequest | RpcNotification) -> object:
+        return result_for(msg)
+
+    handler = async_handler if use_async else result_for
+    client, server = _pipe_pair(right_kwargs={"handler": handler})
+    async with client, server:
+        bad = asyncio.create_task(client.request("bad"))
+        bad_int = asyncio.create_task(client.request("int"))
+        good = asyncio.create_task(client.request("good"))
+        done, _ = await asyncio.wait({bad, bad_int, good}, timeout=2)
+        assert done == {bad, bad_int, good}
+        assert good.result() == b'"ok"'
+        for task in (bad, bad_int):
+            exc = task.exception()
+            assert isinstance(exc, RpcError)
+            assert exc.code == -32603
