@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
+import gc
 import json
 import os
 import signal
@@ -13,6 +15,7 @@ import pytest
 from stdiorpc import (
     ChannelClosedError,
     Framing,
+    JsonRpcChannel,
     StdioChannel,
     is_windows_batch_path,
 )
@@ -296,3 +299,32 @@ async def test_env_none_removes_inherited_var(monkeypatch: pytest.MonkeyPatch) -
         frame = await ch.recv()
     assert frame == b'{"val": null}'
 
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="checks the pid with os.kill(pid, 0)")
+@pytest.mark.parametrize("channel_cls", [StdioChannel, JsonRpcChannel])
+async def test_unreferenced_unclosed_channel_terminates_its_child(
+    channel_cls: type[StdioChannel | JsonRpcChannel],
+) -> None:
+    """Dropping a channel without `close()` must not leak the child (no Rust<->Python cycle)."""
+    ch = channel_cls.spawn([sys.executable, "-c", "import time; time.sleep(30)"])
+    pid = ch.pid
+    assert pid is not None
+    del ch
+    gc.collect()
+    for _ in range(60):
+        if not _pid_alive(pid):
+            break
+        await asyncio.sleep(0.05)
+    alive = _pid_alive(pid)
+    if alive:
+        os.kill(pid, signal.SIGKILL)
+    assert not alive

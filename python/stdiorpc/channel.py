@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -77,6 +78,27 @@ def _split_env(
     return (set_vars or None), (remove_vars or None)
 
 
+def _weak_waker(
+    on_readable: Callable[[], None], loop: asyncio.AbstractEventLoop
+) -> Callable[[], None]:
+    """Build the wake callback Rust calls from its I/O thread, without keeping the channel alive.
+
+    Rust holds the callback as long as the native channel lives. A bound method would form a
+    channel -> native channel -> callback -> channel cycle the garbage collector can't see
+    through the extension: a channel dropped without `close()` would never be collected and
+    its child process never terminated.
+    """
+    ref = weakref.WeakMethod(on_readable)
+
+    def wake() -> None:
+        callback = ref()
+        if callback is not None:
+            with contextlib.suppress(RuntimeError):  # loop closed
+                loop.call_soon_threadsafe(callback)
+
+    return wake
+
+
 def _resolve_user(user: str | int | None) -> tuple[int | None, int | None]:
     if user is None:
         return None, None
@@ -113,7 +135,7 @@ class StdioChannel:
         self._eof_returncode: int | None = None
         self._data_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
-        self._native.set_waker(self._wake_from_rust)
+        self._native.set_waker(_weak_waker(self._on_readable, loop))
         self._drain_control()
 
     @classmethod
@@ -218,10 +240,6 @@ class StdioChannel:
             record_path=os.fspath(record_path) if record_path is not None else None,
         )
         return cls(native, loop=loop, on_skipped=on_skipped)
-
-    def _wake_from_rust(self) -> None:
-        with contextlib.suppress(RuntimeError):
-            self._loop.call_soon_threadsafe(self._on_readable)
 
     def _on_readable(self) -> None:
         # Always drain control events (`stderr`, `skipped`) promptly without pulling data

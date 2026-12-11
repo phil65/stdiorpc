@@ -36,6 +36,7 @@ from stdiorpc.channel import (
     _resolve_user,
     _split_env,
     _to_bytes,
+    _weak_waker,
 )
 from stdiorpc.exceptions import ChannelClosedError, ProcessExitError, RpcError
 
@@ -132,7 +133,7 @@ class JsonRpcChannel:
         self._eof_returncode: int | None = None
         self._drain_scheduled = False
 
-        self._native.set_waker(self._wake_from_rust)
+        self._native.set_waker(_weak_waker(self._on_readable, loop))
         self._on_readable()
 
     @classmethod
@@ -277,10 +278,6 @@ class JsonRpcChannel:
             on_skipped=on_skipped,
             on_handler_error=on_handler_error,
         )
-
-    def _wake_from_rust(self) -> None:
-        with contextlib.suppress(RuntimeError):
-            self._loop.call_soon_threadsafe(self._on_readable)
 
     def _drain_control(self) -> None:
         for item in self._native.drain_control():
