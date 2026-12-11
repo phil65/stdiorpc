@@ -1,6 +1,6 @@
 [package]
 name = "stdiorpc-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Pure-Rust framed stdio transport (NDJSON + Content-Length) and zero-copy JSON-RPC 2.0 envelope engine"
