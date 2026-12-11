@@ -52,6 +52,32 @@ async with JsonRpcChannel.spawn(
                 await on_update(method, raw_params)
 ```
 
+## Child process tree
+
+With `kill_on_exit=True` (the default), the child's whole process tree ends with the channel,
+including the MCP servers, shells and tools an agent starts:
+
+- **POSIX:** the child leads its own session and process group (`setsid`). It is detached from
+  the terminal: Ctrl+C in the terminal reaches only your program, which then closes its
+  channels. `close()` closes stdin and waits `graceful_timeout` for the child to exit, then
+  sends `SIGTERM` to the group and `SIGKILL` after `terminate_timeout`. Whenever the child
+  has exited (on its own or after `close()`), whatever is still in its group gets `SIGTERM`,
+  then `SIGKILL` within the terminate window (2 s when the child exited by itself). This
+  also ends a stdout that a leftover grandchild kept open.
+- **Interpreter exit:** channels still open (the program quit without awaiting `close()`)
+  have their groups terminated by an `atexit` hook: `SIGTERM`, then `SIGKILL` after 2 s.
+- **Linux:** the child also gets `PR_SET_PDEATHSIG=SIGTERM`, which covers a parent killed
+  with `SIGKILL` for the direct child (not for its descendants, and not for a child that
+  ignores `SIGTERM`). macOS has no equivalent: a well-behaved child still exits on stdin EOF.
+- **Windows:** the child runs in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: the
+  job is terminated when the child exits or the channel closes, and the OS kills it when
+  the parent process dies in any way.
+- Only groups stdiorpc created are signalled, never the caller's own. A process that moves
+  itself into a new session (a daemon) is outside the group and keeps running.
+
+`kill_on_exit=False` keeps the child in the caller's process group and signals only the
+child itself.
+
 ## Benchmarks vs `aclientp.Connection` (Python 3.14.10)
 
 Head-to-head over real OS pipes & subprocesses with full Pydantic validation (`benchmarks/bench_vs_aclientp.py`):

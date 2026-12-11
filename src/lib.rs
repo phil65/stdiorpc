@@ -12,7 +12,7 @@ use pyo3::types::{PyAny, PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use stdiorpc_core::{
     ChannelConfig, ChannelError, ChannelEvent, ControlEvent, DEFAULT_MAX_FRAME_BYTES, Framing,
     RpcFrame, RpcId, SpawnConfig, StdioChannelCore, WakeCallback,
-    is_windows_batch_path as core_is_win_batch,
+    is_windows_batch_path as core_is_win_batch, terminate_all_groups,
 };
 
 const FRAMING_NDJSON: u8 = 0;
@@ -606,10 +606,19 @@ fn is_windows_batch_path(path: &str) -> bool {
     core_is_win_batch(path)
 }
 
+/// Terminates the process groups of all spawned children that may still be running:
+/// `SIGTERM`, then `SIGKILL` after `timeout_ms`. Registered with `atexit`; returns the
+/// number of groups signalled (always 0 on Windows, where job objects do this).
+#[pyfunction]
+fn terminate_process_groups(py: Python<'_>, timeout_ms: u64) -> usize {
+    py.detach(|| terminate_all_groups(Duration::from_millis(timeout_ms)))
+}
+
 #[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeChannel>()?;
     m.add_function(wrap_pyfunction!(is_windows_batch_path, m)?)?;
+    m.add_function(wrap_pyfunction!(terminate_process_groups, m)?)?;
     m.add("FRAMING_NDJSON", FRAMING_NDJSON)?;
     m.add("FRAMING_CONTENT_LENGTH", FRAMING_CONTENT_LENGTH)?;
     m.add("EV_STDERR", EV_STDERR)?;
