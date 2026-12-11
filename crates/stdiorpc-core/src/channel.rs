@@ -541,137 +541,150 @@ impl StdioChannelCore {
                     let _ = tx.send(Some(code));
                 };
 
-                tokio::select! {
-                    req = &mut close_rx => {
-                        closed_lc.store(true, Ordering::Release);
-                        incoming_lc.set_discard_data();
-                        let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
-                            Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
-                            Err(_) => (
-                                Duration::from_millis(200),
-                                Duration::from_millis(500),
-                                Duration::from_secs(1),
-                                None,
-                            ),
-                        };
-                        outgoing_lc.mark_closing();
-                        if let Some(wh) = writer_handle.take() {
-                            let _ = tokio::time::timeout(flush_timeout, wh).await;
-                        }
-
-                        let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
-                            Ok(Ok(s)) => Some(s),
-                            _ => {
-                                managed.terminate_graceful();
-                                match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
-                                    Ok(Ok(s)) => Some(s),
-                                    _ => {
-                                        managed.force_kill();
-                                        managed.child.wait().await.ok()
-                                    }
-                                }
-                            }
-                        };
-                        exit_code = status.and_then(exit_status_code);
-                        finish_exit(exit_code, &returncode_lc, &exit_tx);
-                        if let Some(sh) = stderr_handle.take() {
-                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
-                        }
-                        if let Some(rh) = reader_handle.take() {
-                            rh.abort();
-                        }
-                        if let Some(r) = &rec_lc {
-                            r.flush();
-                        }
-                        incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
-                        if let Some(tx) = done_tx {
-                            let _ = tx.send(exit_code);
-                        }
-                    }
-                    _ = eof_rx => {
-                        // Stdout hit EOF naturally. Wait briefly for quick exit + stderr drain.
-                        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(300), managed.child.wait()).await {
+                let mut eof_rx = eof_rx;
+                'lifecycle: loop {
+                    tokio::select! {
+                        res = managed.child.wait(), if !child_exited => {
+                            // The child exited but its stdout is still open (e.g. a grandchild
+                            // inherited it): record the exit code so `wait()` / `returncode` don't
+                            // hang until the pipe closes, and keep reading until EOF or `close()`.
                             child_exited = true;
-                            exit_code = exit_status_code(s);
-                            finish_exit(exit_code, &returncode_lc, &exit_tx);
-                        } else if let Ok(Some(s)) = managed.child.try_wait() {
-                            child_exited = true;
-                            exit_code = exit_status_code(s);
+                            exit_code = res.ok().and_then(exit_status_code);
                             finish_exit(exit_code, &returncode_lc, &exit_tx);
                         }
-                        if child_exited && let Some(sh) = stderr_handle.take() {
-                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
-                        }
-                        if let Some(r) = &rec_lc {
-                            r.flush();
-                        }
-                        incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
-
-                        // Keep watching both child exit (for `wait()`) and explicit `close()`.
-                        loop {
-                            if child_exited {
-                                if let Ok(req) = close_rx.await {
-                                    closed_lc.store(true, Ordering::Release);
-                                    outgoing_lc.mark_closing();
-                                    if let Some(wh) = writer_handle.take() {
-                                        let _ = tokio::time::timeout(req.flush_timeout, wh).await;
-                                    }
-                                    if let Some(sh) = stderr_handle.take() {
-                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
-                                    }
-                                    let _ = req.done.send(exit_code);
-                                }
-                                break;
+                        req = &mut close_rx => {
+                            closed_lc.store(true, Ordering::Release);
+                            incoming_lc.set_discard_data();
+                            let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
+                                Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
+                                Err(_) => (
+                                    Duration::from_millis(200),
+                                    Duration::from_millis(500),
+                                    Duration::from_secs(1),
+                                    None,
+                                ),
+                            };
+                            outgoing_lc.mark_closing();
+                            if let Some(wh) = writer_handle.take() {
+                                let _ = tokio::time::timeout(flush_timeout, wh).await;
                             }
 
-                            tokio::select! {
-                                res = managed.child.wait() => {
-                                    child_exited = true;
-                                    exit_code = res.ok().and_then(exit_status_code);
-                                    if let Some(sh) = stderr_handle.take() {
-                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
-                                    }
-                                    finish_exit(exit_code, &returncode_lc, &exit_tx);
-                                }
-                                req = &mut close_rx => {
-                                    closed_lc.store(true, Ordering::Release);
-                                    outgoing_lc.mark_closing();
-                                    let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
-                                        Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
-                                        Err(_) => (
-                                            Duration::from_millis(200),
-                                            Duration::from_millis(200),
-                                            Duration::from_secs(1),
-                                            None,
-                                        ),
-                                    };
-                                    if let Some(wh) = writer_handle.take() {
-                                        let _ = tokio::time::timeout(flush_timeout, wh).await;
-                                    }
-                                    let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
+                            let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
+                                Ok(Ok(s)) => Some(s),
+                                _ => {
+                                    managed.terminate_graceful();
+                                    match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
                                         Ok(Ok(s)) => Some(s),
                                         _ => {
-                                            managed.terminate_graceful();
-                                            match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
-                                                Ok(Ok(s)) => Some(s),
-                                                _ => {
-                                                    managed.force_kill();
-                                                    managed.child.wait().await.ok()
-                                                }
-                                            }
+                                            managed.force_kill();
+                                            managed.child.wait().await.ok()
                                         }
-                                    };
-                                    exit_code = status.and_then(exit_status_code);
-                                    if let Some(sh) = stderr_handle.take() {
-                                        let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                                     }
-                                    finish_exit(exit_code, &returncode_lc, &exit_tx);
-                                    if let Some(tx) = done_tx {
-                                        let _ = tx.send(exit_code);
+                                }
+                            };
+                            exit_code = status.and_then(exit_status_code);
+                            finish_exit(exit_code, &returncode_lc, &exit_tx);
+                            if let Some(sh) = stderr_handle.take() {
+                                let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                            }
+                            if let Some(rh) = reader_handle.take() {
+                                rh.abort();
+                            }
+                            if let Some(r) = &rec_lc {
+                                r.flush();
+                            }
+                            incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
+                            if let Some(tx) = done_tx {
+                                let _ = tx.send(exit_code);
+                            }
+                            break 'lifecycle;
+                        }
+                        _ = &mut eof_rx => {
+                            // Stdout hit EOF naturally. Wait briefly for quick exit + stderr drain.
+                            if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_millis(300), managed.child.wait()).await {
+                                child_exited = true;
+                                exit_code = exit_status_code(s);
+                                finish_exit(exit_code, &returncode_lc, &exit_tx);
+                            } else if let Ok(Some(s)) = managed.child.try_wait() {
+                                child_exited = true;
+                                exit_code = exit_status_code(s);
+                                finish_exit(exit_code, &returncode_lc, &exit_tx);
+                            }
+                            if child_exited && let Some(sh) = stderr_handle.take() {
+                                let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                            }
+                            if let Some(r) = &rec_lc {
+                                r.flush();
+                            }
+                            incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
+
+                            // Keep watching both child exit (for `wait()`) and explicit `close()`.
+                            loop {
+                                if child_exited {
+                                    if let Ok(req) = close_rx.await {
+                                        closed_lc.store(true, Ordering::Release);
+                                        outgoing_lc.mark_closing();
+                                        if let Some(wh) = writer_handle.take() {
+                                            let _ = tokio::time::timeout(req.flush_timeout, wh).await;
+                                        }
+                                        if let Some(sh) = stderr_handle.take() {
+                                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                        }
+                                        let _ = req.done.send(exit_code);
                                     }
                                     break;
                                 }
+
+                                tokio::select! {
+                                    res = managed.child.wait() => {
+                                        child_exited = true;
+                                        exit_code = res.ok().and_then(exit_status_code);
+                                        if let Some(sh) = stderr_handle.take() {
+                                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                        }
+                                        finish_exit(exit_code, &returncode_lc, &exit_tx);
+                                    }
+                                    req = &mut close_rx => {
+                                        closed_lc.store(true, Ordering::Release);
+                                        outgoing_lc.mark_closing();
+                                        let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
+                                            Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
+                                            Err(_) => (
+                                                Duration::from_millis(200),
+                                                Duration::from_millis(200),
+                                                Duration::from_secs(1),
+                                                None,
+                                            ),
+                                        };
+                                        if let Some(wh) = writer_handle.take() {
+                                            let _ = tokio::time::timeout(flush_timeout, wh).await;
+                                        }
+                                        let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
+                                            Ok(Ok(s)) => Some(s),
+                                            _ => {
+                                                managed.terminate_graceful();
+                                                match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
+                                                    Ok(Ok(s)) => Some(s),
+                                                    _ => {
+                                                        managed.force_kill();
+                                                        managed.child.wait().await.ok()
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        exit_code = status.and_then(exit_status_code);
+                                        if let Some(sh) = stderr_handle.take() {
+                                            let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
+                                        }
+                                        finish_exit(exit_code, &returncode_lc, &exit_tx);
+                                        if let Some(tx) = done_tx {
+                                            let _ = tx.send(exit_code);
+                                        }
+                                        break;
+                                    }
+                                }
                             }
+                            break 'lifecycle;
                         }
                     }
                 }

@@ -328,3 +328,14 @@ async def test_unreferenced_unclosed_channel_terminates_its_child(
     if alive:
         os.kill(pid, signal.SIGKILL)
     assert not alive
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses sh and a background job")
+async def test_wait_returns_when_child_exits_while_grandchild_holds_stdout() -> None:
+    """`wait()` follows the child's exit, like asyncio, not the end of its stdout pipe."""
+    ch = StdioChannel.spawn(["sh", "-c", "sleep 2 & exit 3"])
+    try:
+        assert await ch.wait(timeout=1.5) == 3
+        assert ch.returncode == 3
+    finally:
+        await ch.close()
