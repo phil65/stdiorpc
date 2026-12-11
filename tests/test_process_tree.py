@@ -1,0 +1,262 @@
+"""The child's whole process tree ends with the channel (process group / job object)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+
+import pytest
+from stdiorpc import StdioChannel
+
+POSIX = sys.platform != "win32"
+posix_only = pytest.mark.skipif(not POSIX, reason="POSIX signals and process groups")
+
+# The agent starts a grandchild, waits until it is ready, prints both pids and then:
+# "eof" exits when stdin closes, "exit" exits at once, "hang" ignores stdin.
+# argv: mode, agent ignores SIGTERM (0/1), grandchild ignores SIGTERM (0/1),
+#       grandchild inherits the agent's stdout (0/1)
+AGENT = textwrap.dedent(
+    """
+    import json, os, signal, subprocess, sys, time
+    mode, ignore, gc_ignore, gc_stdout = sys.argv[1], *(a == "1" for a in sys.argv[2:5])
+    if ignore:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    code = "import signal, sys, time\\n"
+    if gc_ignore:
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+    code += "sys.stderr.write('ready\\\\n'); sys.stderr.flush(); time.sleep(60)"
+    gc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdin=subprocess.DEVNULL,
+        stdout=None if gc_stdout else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    gc.stderr.readline()
+    print(json.dumps({"pid": os.getpid(), "grandchild": gc.pid}), flush=True)
+    if mode == "eof":
+        sys.stdin.read()
+    elif mode == "hang":
+        while True:
+            time.sleep(1)
+    """
+)
+
+
+def _agent(mode: str, *, ignore: bool = False, gc_ignore: bool = False, gc_stdout: bool = False):
+    flags = [str(int(f)) for f in (ignore, gc_ignore and POSIX, gc_stdout)]
+    return [sys.executable, "-c", AGENT, mode, *flags]
+
+
+def _pid_alive(pid: int) -> bool:
+    if not POSIX:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie waiting for init to reap it counts as gone
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _alive_after(pids: list[int], timeout: float) -> list[int]:
+    deadline = time.monotonic() + timeout
+    while (alive := [p for p in pids if _pid_alive(p)]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return alive
+
+
+def _kill(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            if POSIX:
+                os.kill(pid, signal.SIGKILL)
+            else:
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        except OSError:
+            pass
+
+
+async def _pids(ch: StdioChannel) -> list[int]:
+    frame = await asyncio.wait_for(ch.recv(), 15)
+    assert frame is not None
+    info = json.loads(frame)
+    return [info["pid"], info["grandchild"]]
+
+
+async def test_close_stops_grandchild_after_agent_exits_on_stdin_eof() -> None:
+    """The agent exits cleanly on stdin EOF, but what it started must not keep running."""
+    ch = StdioChannel.spawn(_agent("eof"))
+    pids = await _pids(ch)
+    try:
+        await ch.close(graceful_timeout=5.0, terminate_timeout=2.0)
+        assert ch.returncode == 0  # the agent itself exited on its own
+        assert _alive_after(pids, 0.5) == []
+    finally:
+        _kill(pids)
+
+
+@posix_only
+async def test_close_kills_a_tree_that_ignores_stdin_eof_and_sigterm() -> None:
+    ch = StdioChannel.spawn(_agent("hang", ignore=True, gc_ignore=True))
+    pids = await _pids(ch)
+    try:
+        start = time.monotonic()
+        await ch.close(flush_timeout=0.2, graceful_timeout=0.2, terminate_timeout=0.5)
+        elapsed = time.monotonic() - start
+        assert ch.returncode == -signal.SIGKILL
+        assert _alive_after(pids, 0.5) == []
+        # One terminate window for the whole group, not one per escalation step.
+        assert elapsed < 2.0
+    finally:
+        _kill(pids)
+
+
+@posix_only
+async def test_close_kills_grandchild_ignoring_sigterm_after_agent_obeys_it() -> None:
+    """The agent dies of SIGTERM; its grandchild ignores it and must be SIGKILLed."""
+    ch = StdioChannel.spawn(_agent("hang", gc_ignore=True))
+    pids = await _pids(ch)
+    try:
+        await ch.close(graceful_timeout=0.2, terminate_timeout=0.5)
+        assert ch.returncode == -signal.SIGTERM
+        assert _alive_after(pids, 0.5) == []
+    finally:
+        _kill(pids)
+
+
+async def test_agent_exit_stops_its_group_and_ends_stdout() -> None:
+    """An agent that exits leaves a grandchild holding stdout: EOF must still come."""
+    ch = StdioChannel.spawn(_agent("exit", gc_ignore=True, gc_stdout=True))
+    pids = await _pids(ch)
+    try:
+        # Without the group sweep, the grandchild keeps stdout open for 60 s.
+        assert await asyncio.wait_for(ch.recv(), 10) is None
+        assert ch.returncode == 0
+        assert _alive_after(pids, 0.5) == []
+    finally:
+        _kill(pids)
+        await ch.close()
+
+
+@posix_only
+async def test_kill_on_exit_false_leaves_the_tree_alone() -> None:
+    ch = StdioChannel.spawn(_agent("eof"), kill_on_exit=False)
+    pids = await _pids(ch)
+    try:
+        await ch.close()
+        assert ch.returncode == 0
+        assert _alive_after(pids[1:], 0.0) == pids[1:]  # the grandchild is not ours to stop
+    finally:
+        _kill(pids)
+
+
+HARNESS_SIGNALS = textwrap.dedent(
+    """
+    import asyncio, atexit, json, signal, sys
+
+    got, pids = [], []
+    signal.signal(signal.SIGTERM, lambda *a: got.append("SIGTERM"))
+    signal.signal(signal.SIGHUP, lambda *a: got.append("SIGHUP"))
+    # Registered before stdiorpc's own exit hook, so it runs after it.
+    atexit.register(lambda: print(json.dumps({"pids": pids, "got": got}), flush=True))
+
+    from stdiorpc import StdioChannel
+
+    agent = json.loads(sys.argv[1])
+
+    async def main():
+        for kill_on_exit in (False, True):
+            ch = StdioChannel.spawn(agent, kill_on_exit=kill_on_exit)
+            info = json.loads(await ch.recv())
+            pids.extend([info["pid"], info["grandchild"]])
+            await ch.close(graceful_timeout=0.2, terminate_timeout=0.5)
+        ch = StdioChannel.spawn(agent)  # left open: terminated at exit
+        info = json.loads(await ch.recv())
+        pids.extend([info["pid"], info["grandchild"]])
+        return ch
+
+    ch = asyncio.run(main())
+    """
+)
+
+
+@posix_only
+def test_callers_own_process_group_is_never_signalled() -> None:
+    """Runs in a fresh session so a stray `killpg` would hit the harness, not pytest."""
+    agent = _agent("hang", ignore=True, gc_ignore=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", HARNESS_SIGNALS, json.dumps(agent)],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        start_new_session=True,
+    )
+    out = json.loads(proc.stdout.splitlines()[-1]) if proc.stdout else {}
+    pids = out.get("pids", [])
+    try:
+        assert proc.returncode == 0, proc.stderr
+        assert out["got"] == []
+    finally:
+        _kill(pids)
+
+
+HARNESS_EXIT = textwrap.dedent(
+    """
+    import asyncio, json, sys
+    from stdiorpc import StdioChannel
+
+    agent = json.loads(sys.argv[1])
+    channels = []
+
+    async def main():
+        ch = StdioChannel.spawn(agent)
+        channels.append(ch)
+        info = json.loads(await ch.recv())
+        print(json.dumps([info["pid"], info["grandchild"]]), flush=True)
+
+    asyncio.run(main())
+    # exits without closing the channel (e.g. a TUI quitting without awaiting cleanup)
+    """
+)
+
+
+@posix_only
+def test_children_left_open_at_exit_are_terminated() -> None:
+    """Interpreter exit stops a tree that ignores SIGTERM (PDEATHSIG would only TERM it)."""
+    agent = _agent("hang", ignore=True, gc_ignore=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", HARNESS_EXIT, json.dumps(agent)],
+        capture_output=True,
+        text=True,
+        timeout=25,
+        start_new_session=True,
+    )
+    pids = json.loads(proc.stdout.splitlines()[-1]) if proc.stdout else []
+    try:
+        assert proc.returncode == 0, proc.stderr
+        assert len(pids) == 2
+        assert _alive_after(pids, 1.0) == []
+    finally:
+        _kill(pids)

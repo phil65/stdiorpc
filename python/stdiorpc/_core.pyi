@@ -17,6 +17,7 @@ __all__ = [
     "RPC_RESPONSE_OK",
     "NativeChannel",
     "is_windows_batch_path",
+    "terminate_process_groups",
 ]
 
 FRAMING_NDJSON: int
@@ -36,6 +37,7 @@ RPC_BATCH: int
 RPC_INVALID: int
 
 def is_windows_batch_path(path: str) -> bool: ...
+def terminate_process_groups(timeout_ms: int) -> int: ...
 
 @final
 class NativeChannel:

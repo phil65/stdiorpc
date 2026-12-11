@@ -2,6 +2,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone)]
@@ -32,30 +39,32 @@ pub fn is_windows_batch_path(path: &str) -> bool {
     })
 }
 
+/// How long a process group gets after `SIGTERM` before it is `SIGKILL`ed, when no
+/// `close()` timeout applies (the leader exited on its own, or at interpreter exit).
+pub const DEFAULT_GROUP_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(20);
+
 pub struct ManagedChild {
     pub child: Child,
     pub pid: Option<u32>,
+    /// The process group stdiorpc created for the child (`setsid`), until it has been swept.
     #[cfg(unix)]
-    pub own_process_group: bool,
+    group: Option<GroupHandle>,
+    /// Set once the child has been reaped: its pid may be reused from then on.
+    #[cfg(unix)]
+    reaped: bool,
     #[cfg(windows)]
-    _job: Option<WindowsJob>,
+    job: Option<WindowsJob>,
 }
 
 impl ManagedChild {
-    /// Sends a graceful termination signal (`SIGTERM` to process group on Unix; kill on Windows).
+    /// Sends a graceful termination signal (`SIGTERM` to the child's own process group on
+    /// Unix, or to the child alone without one; kill on Windows).
     pub fn terminate_graceful(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            let target = if self.own_process_group {
-                -(pid as libc::pid_t)
-            } else {
-                pid as libc::pid_t
-            };
-            // SAFETY: sending SIGTERM to a valid pid/pgid owned by us.
-            unsafe {
-                libc::kill(target, libc::SIGTERM);
-            }
-        }
+        self.signal(libc::SIGTERM);
         #[cfg(windows)]
         {
             let _ = self.child.start_kill();
@@ -65,18 +74,179 @@ impl ManagedChild {
     /// Force-kills the child (and its process group on Unix).
     pub fn force_kill(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            let target = if self.own_process_group {
-                -(pid as libc::pid_t)
-            } else {
-                pid as libc::pid_t
-            };
-            // SAFETY: sending SIGKILL to a valid pid/pgid owned by us.
+        self.signal(libc::SIGKILL);
+        let _ = self.child.start_kill();
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, sig: libc::c_int) {
+        if self.reaped {
+            return;
+        }
+        if let Some(group) = &self.group {
+            signal_group(group.pgid, sig);
+        } else if let Some(pid) = self.pid {
+            // SAFETY: the child has not been reaped yet, so `pid` still names it.
             unsafe {
-                libc::kill(target, libc::SIGKILL);
+                libc::kill(pid as libc::pid_t, sig);
             }
         }
-        let _ = self.child.start_kill();
+    }
+
+    /// Call once the child has exited and been reaped (`child.wait()` returned): the rest of
+    /// its process group (processes it started and left behind) gets `SIGTERM`, and
+    /// `SIGKILL` after `grace` if it is still there. Runs once; later calls return at once.
+    ///
+    /// Never signals the caller's own process group, and only a group stdiorpc created
+    /// with `setsid`. On Windows the child's job object is terminated (no graceful step).
+    pub async fn sweep_group(&mut self, grace: Duration) {
+        #[cfg(unix)]
+        {
+            self.reaped = true;
+            if let Some(group) = self.group.take() {
+                sweep_unix_group(group.pgid, grace).await;
+                drop(group);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = grace;
+            if let Some(job) = self.job.take() {
+                job.terminate();
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = grace;
+    }
+}
+
+/// A process group stdiorpc created, listed in [`GROUPS`] while it may have members.
+#[cfg(unix)]
+struct GroupHandle {
+    pgid: libc::pid_t,
+    token: u64,
+}
+
+#[cfg(unix)]
+impl GroupHandle {
+    fn register(pgid: libc::pid_t) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let token = NEXT.fetch_add(1, Ordering::Relaxed);
+        groups().lock().unwrap().push(GroupEntry {
+            token,
+            pgid,
+            owner: std::process::id(),
+        });
+        Self { pgid, token }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupHandle {
+    fn drop(&mut self) {
+        groups()
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.token != self.token);
+    }
+}
+
+#[cfg(unix)]
+struct GroupEntry {
+    token: u64,
+    pgid: libc::pid_t,
+    /// The process that created the group: a forked child inherits the list but must not
+    /// terminate its parent's groups at its own exit.
+    owner: u32,
+}
+
+#[cfg(unix)]
+fn groups() -> &'static Mutex<Vec<GroupEntry>> {
+    static GROUPS: OnceLock<Mutex<Vec<GroupEntry>>> = OnceLock::new();
+    GROUPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Sends `sig` to process group `pgid`; `sig == 0` probes whether it still has members.
+/// Returns false if nothing was signalled, and refuses the caller's own group (and the
+/// pseudo groups 0 and 1) outright.
+#[cfg(unix)]
+fn signal_group(pgid: libc::pid_t, sig: libc::c_int) -> bool {
+    if !may_signal_group(pgid) {
+        return false;
+    }
+    // SAFETY: `kill` with a negative pid signals a process group; no memory is involved.
+    unsafe { libc::kill(-pgid, sig) == 0 }
+}
+
+#[cfg(unix)]
+fn may_signal_group(pgid: libc::pid_t) -> bool {
+    // SAFETY: `getpgrp` cannot fail.
+    pgid > 1 && pgid != unsafe { libc::getpgrp() }
+}
+
+/// `SIGTERM` to the group, poll until it is empty, `SIGKILL` whatever is left after `grace`.
+///
+/// After the leader has been reaped, the group's id stays reserved as long as any member
+/// is alive (POSIX), so the signals cannot reach an unrelated group; the only window is the
+/// 20 ms between the last member's exit and the next probe.
+#[cfg(unix)]
+async fn sweep_unix_group(pgid: libc::pid_t, grace: Duration) {
+    if !signal_group(pgid, 0) {
+        return;
+    }
+    signal_group(pgid, libc::SIGTERM);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        tokio::time::sleep(GROUP_POLL).await;
+        if !signal_group(pgid, 0) {
+            return;
+        }
+    }
+    signal_group(pgid, libc::SIGKILL);
+    // Give the kernel a moment so callers that check right after `close()` see them gone.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline && signal_group(pgid, 0) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Terminates every process group this process created that may still have members:
+/// `SIGTERM`, then `SIGKILL` for groups still there after `grace`. For interpreter exit,
+/// when channels the program did not close would otherwise outlive it (Linux's
+/// `PR_SET_PDEATHSIG` only sends `SIGTERM`, and only to the direct child; macOS has
+/// nothing like it). Blocks the calling thread for at most `grace` plus a few ms.
+/// Returns the number of groups that were signalled. A no-op on Windows, where the
+/// job objects kill the trees when the process exits.
+pub fn terminate_all_groups(grace: Duration) -> usize {
+    #[cfg(unix)]
+    {
+        let me = std::process::id();
+        let pgids: Vec<libc::pid_t> = groups()
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.owner == me)
+            .map(|entry| entry.pgid)
+            .collect();
+        let mut live: Vec<libc::pid_t> = pgids
+            .into_iter()
+            .filter(|&pgid| signal_group(pgid, libc::SIGTERM))
+            .collect();
+        let signalled = live.len();
+        let deadline = Instant::now() + grace;
+        while !live.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(GROUP_POLL);
+            live.retain(|&pgid| signal_group(pgid, 0));
+        }
+        for pgid in live {
+            signal_group(pgid, libc::SIGKILL);
+        }
+        signalled
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        0
     }
 }
 
@@ -127,17 +297,29 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
     }
 
     #[cfg(unix)]
-    let own_process_group = cfg.kill_on_exit;
-
-    #[cfg(unix)]
     if cfg.kill_on_exit {
-        // SAFETY: only async-signal-safe syscalls (`setsid`, `prctl`) are invoked in `pre_exec`.
+        // The child leads a new session and process group, so the whole tree it starts can
+        // be signalled without touching the caller's group. A new session (rather than
+        // `setpgid(0, 0)`) also detaches it from the terminal: it can't steal keystrokes or
+        // get stopped by SIGTTIN, and terminal Ctrl+C reaches only the client, which then
+        // closes its channels (or exits, see `terminate_all_groups`).
+        #[cfg(target_os = "linux")]
+        // SAFETY: `getpid` cannot fail.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: only async-signal-safe syscalls (`setsid`, `prctl`, `getppid`) run in
+        // `pre_exec`, and the error path does not allocate.
         unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
                 #[cfg(target_os = "linux")]
                 {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    // The parent may have died before `prctl`: then no signal would come.
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
                 }
                 Ok(())
             });
@@ -153,8 +335,18 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
     let child = cmd.spawn()?;
     let pid = child.id();
 
+    // `setsid` ran before `exec` (or `spawn` failed), and a session leader can't move to
+    // another group, so the child's pid is its process group id from here on.
+    #[cfg(unix)]
+    let group = match pid {
+        Some(pid) if cfg.kill_on_exit && may_signal_group(pid as libc::pid_t) => {
+            Some(GroupHandle::register(pid as libc::pid_t))
+        }
+        _ => None,
+    };
+
     #[cfg(windows)]
-    let _job = if cfg.kill_on_exit {
+    let job = if cfg.kill_on_exit {
         child.raw_handle().and_then(|h| WindowsJob::assign(h).ok())
     } else {
         None
@@ -164,9 +356,11 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
         child,
         pid,
         #[cfg(unix)]
-        own_process_group,
+        group,
+        #[cfg(unix)]
+        reaped: false,
         #[cfg(windows)]
-        _job,
+        job,
     })
 }
 
@@ -221,6 +415,16 @@ impl WindowsJob {
 }
 
 #[cfg(windows)]
+impl WindowsJob {
+    /// Kills every process still in the job (the child's leftover descendants).
+    fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for WindowsJob {
     fn drop(&mut self) {
         unsafe {
@@ -240,5 +444,18 @@ mod tests {
         assert!(is_windows_batch_path("C:claude.cmd:stream"));
         assert!(!is_windows_batch_path("/usr/local/bin/claude"));
         assert!(!is_windows_batch_path(r"C:\bin\claude.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_signals_the_callers_own_group() {
+        // SAFETY: `getpgrp` cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        assert!(!may_signal_group(own));
+        assert!(!may_signal_group(0));
+        assert!(!may_signal_group(1));
+        assert!(!may_signal_group(-own));
+        // A probe of our own group would succeed if it were sent; it must be refused.
+        assert!(!signal_group(own, 0));
     }
 }

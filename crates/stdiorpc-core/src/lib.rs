@@ -12,7 +12,7 @@ pub use framing::{
     DEFAULT_MAX_FRAME_BYTES, DecodedItem, DecodedSlice, FrameDecoder, Framing, SkipReason,
     encode_frame_into,
 };
-pub use process::{SpawnConfig, is_windows_batch_path};
+pub use process::{SpawnConfig, is_windows_batch_path, terminate_all_groups};
 pub use rpc::{
     RpcFrame, RpcId, encode_rpc_error, encode_rpc_notification, encode_rpc_request,
     encode_rpc_response, parse_rpc_frame,
