@@ -397,17 +397,34 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Finds the `Content-Length` value in a header block.
+///
+/// Takes the last `content-length:` (any case) that doesn't continue a longer header name, so
+/// bytes glued in front of the header still resync the stream: stray text a server printed to
+/// stdout (`Starting server...\nContent-Length: 42`) or the tail of a body whose declared length
+/// was too short (`...}Content-Length: 42`). Matching only whole `\r\n`-separated lines would
+/// turn every following body into the next "header" and lose all later frames.
 fn parse_content_length(header_bytes: &[u8]) -> Option<usize> {
-    let header_str = std::str::from_utf8(header_bytes).ok()?;
-    for line in header_str.split("\r\n") {
-        let Some((name, val)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            return val.trim().parse::<usize>().ok();
-        }
-    }
-    None
+    const NAME: &[u8] = b"content-length:";
+    let pos = header_bytes
+        .windows(NAME.len())
+        .enumerate()
+        .rev()
+        .find(|&(i, w)| {
+            w.eq_ignore_ascii_case(NAME)
+                && (i == 0 || {
+                    let prev = header_bytes[i - 1];
+                    !(prev.is_ascii_alphanumeric() || prev == b'-' || prev == b'_')
+                })
+        })?
+        .0;
+    let rest = &header_bytes[pos + NAME.len()..];
+    let end = memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end])
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -459,6 +476,33 @@ mod tests {
             }
         ));
         assert_eq!(out[2], DecodedItem::Frame(b"{\"ok\":true}".to_vec()));
+    }
+
+    #[test]
+    fn content_length_resyncs_after_stray_bytes_before_a_header() {
+        let mut dec = FrameDecoder::new(Framing::ContentLength, 1024, false);
+        let mut out = Vec::new();
+        let mut wire = b"Starting language server...\n".to_vec();
+        for body in [&br#"{"i":0}"#[..], br#"{"i":1}"#] {
+            encode_frame_into(Framing::ContentLength, body, &mut wire);
+        }
+        // A short Content-Length leaves the body's tail glued to the next header.
+        wire.extend_from_slice(b"Content-Length: 5\r\n\r\n{\"i\":2}");
+        encode_frame_into(Framing::ContentLength, br#"{"i":3}"#, &mut wire);
+        wire.extend_from_slice(b"X-Content-Length: 1\r\ncontent-length:7\r\n\r\n{\"i\":4}");
+        for chunk in wire.chunks(3) {
+            dec.push(chunk, &mut out);
+        }
+        assert_eq!(
+            out,
+            vec![
+                DecodedItem::Frame(br#"{"i":0}"#.to_vec()),
+                DecodedItem::Frame(br#"{"i":1}"#.to_vec()),
+                DecodedItem::Frame(br#"{"i":"#.to_vec()),
+                DecodedItem::Frame(br#"{"i":3}"#.to_vec()),
+                DecodedItem::Frame(br#"{"i":4}"#.to_vec()),
+            ]
+        );
     }
 
     #[test]

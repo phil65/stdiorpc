@@ -102,6 +102,24 @@ async def test_content_length_framing_roundtrip() -> None:
         assert got == payloads
 
 
+async def test_content_length_resyncs_after_stray_stdout_text() -> None:
+    """A server printing a log line to stdout must not desync every later frame."""
+    script = (
+        "import sys\n"
+        "w = sys.stdout.buffer\n"
+        "w.write(b'Starting language server...\\n')\n"
+        "for i in range(3):\n"
+        "    b = b'{\"i\":%d}' % i\n"
+        "    w.write(b'Content-Length: %d\\r\\n\\r\\n' % len(b) + b)\n"
+        "w.flush()\n"
+    )
+    async with StdioChannel.spawn(
+        [sys.executable, "-c", script], framing=Framing.CONTENT_LENGTH
+    ) as ch:
+        frames = [frame async for frame in ch]
+    assert frames == [b'{"i":0}', b'{"i":1}', b'{"i":2}']
+
+
 async def test_large_frame_beyond_64kb_asyncio_limit() -> None:
     big = json.dumps({"blob": "A" * 512_000}).encode()
     echo = (
