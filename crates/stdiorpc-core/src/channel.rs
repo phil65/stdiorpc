@@ -12,7 +12,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use crate::framing::{
     DEFAULT_MAX_FRAME_BYTES, DecodedSlice, FrameDecoder, Framing, SkipReason, encode_frame_into,
 };
-use crate::process::{SpawnConfig, spawn_child};
+use crate::process::{DEFAULT_GROUP_GRACE, ManagedChild, SpawnConfig, spawn_child};
 use crate::recorder::WireRecorder;
 use crate::rpc::{
     RpcFrame, RpcId, encode_rpc_error, encode_rpc_notification, encode_rpc_request,
@@ -424,6 +424,36 @@ impl IncomingQueue {
     }
 }
 
+/// Ends the child: wait `graceful` for it to exit on its own (stdin is closed by now), then
+/// `SIGTERM` (its process group), then `SIGKILL` after `terminate`; finally stop what it
+/// left in its process group, within what is left of `terminate`.
+async fn shutdown_child(
+    managed: &mut ManagedChild,
+    graceful: Duration,
+    terminate: Duration,
+) -> Option<std::process::ExitStatus> {
+    let mut grace = terminate;
+    let status = match tokio::time::timeout(graceful, managed.child.wait()).await {
+        Ok(Ok(s)) => Some(s),
+        _ => {
+            managed.terminate_graceful();
+            let started = std::time::Instant::now();
+            let status = match tokio::time::timeout(terminate, managed.child.wait()).await {
+                Ok(Ok(s)) => Some(s),
+                _ => {
+                    managed.force_kill();
+                    managed.child.wait().await.ok()
+                }
+            };
+            // The group already got SIGTERM with the child: only the rest of the window.
+            grace = terminate.saturating_sub(started.elapsed());
+            status
+        }
+    };
+    managed.sweep_group(grace).await;
+    status
+}
+
 struct CloseRequest {
     flush_timeout: Duration,
     graceful_timeout: Duration,
@@ -551,6 +581,10 @@ impl StdioChannelCore {
                             child_exited = true;
                             exit_code = res.ok().and_then(exit_status_code);
                             finish_exit(exit_code, &returncode_lc, &exit_tx);
+                            // Like a service manager: once the child is gone, what it left in
+                            // its process group is stopped too (this also ends a stdout that a
+                            // leftover grandchild kept open).
+                            managed.sweep_group(DEFAULT_GROUP_GRACE).await;
                         }
                         req = &mut close_rx => {
                             closed_lc.store(true, Ordering::Release);
@@ -569,19 +603,7 @@ impl StdioChannelCore {
                                 let _ = tokio::time::timeout(flush_timeout, wh).await;
                             }
 
-                            let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
-                                Ok(Ok(s)) => Some(s),
-                                _ => {
-                                    managed.terminate_graceful();
-                                    match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
-                                        Ok(Ok(s)) => Some(s),
-                                        _ => {
-                                            managed.force_kill();
-                                            managed.child.wait().await.ok()
-                                        }
-                                    }
-                                }
-                            };
+                            let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                             exit_code = status.and_then(exit_status_code);
                             finish_exit(exit_code, &returncode_lc, &exit_tx);
                             if let Some(sh) = stderr_handle.take() {
@@ -617,6 +639,9 @@ impl StdioChannelCore {
                                 r.flush();
                             }
                             incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
+                            if child_exited {
+                                managed.sweep_group(DEFAULT_GROUP_GRACE).await;
+                            }
 
                             // Keep watching both child exit (for `wait()`) and explicit `close()`.
                             loop {
@@ -643,6 +668,7 @@ impl StdioChannelCore {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                                         }
                                         finish_exit(exit_code, &returncode_lc, &exit_tx);
+                                        managed.sweep_group(DEFAULT_GROUP_GRACE).await;
                                     }
                                     req = &mut close_rx => {
                                         closed_lc.store(true, Ordering::Release);
@@ -659,19 +685,7 @@ impl StdioChannelCore {
                                         if let Some(wh) = writer_handle.take() {
                                             let _ = tokio::time::timeout(flush_timeout, wh).await;
                                         }
-                                        let status = match tokio::time::timeout(graceful_timeout, managed.child.wait()).await {
-                                            Ok(Ok(s)) => Some(s),
-                                            _ => {
-                                                managed.terminate_graceful();
-                                                match tokio::time::timeout(terminate_timeout, managed.child.wait()).await {
-                                                    Ok(Ok(s)) => Some(s),
-                                                    _ => {
-                                                        managed.force_kill();
-                                                        managed.child.wait().await.ok()
-                                                    }
-                                                }
-                                            }
-                                        };
+                                        let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                                         exit_code = status.and_then(exit_status_code);
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
