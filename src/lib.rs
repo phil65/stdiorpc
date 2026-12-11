@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pyo3::exceptions::{
@@ -61,11 +62,25 @@ fn channel_err_to_py(err: ChannelError) -> PyErr {
     }
 }
 
+/// Set by the exit hook: from then on the I/O thread no longer calls into Python.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `f` with the GIL from the I/O thread, unless the interpreter is exiting. Children
+/// dying at exit still produce events and callbacks; attaching to an interpreter that is
+/// being torn down can crash the process (seen on macOS), and nothing is waiting anymore.
+fn attach_unless_exiting(f: impl FnOnce(Python<'_>)) {
+    // SAFETY: `Py_IsFinalizing` only reads the runtime state and needs no thread state.
+    if EXITING.load(Ordering::Acquire) || unsafe { pyo3::ffi::Py_IsFinalizing() } != 0 {
+        return;
+    }
+    Python::attach(f);
+}
+
 fn wrap_waker(on_wake: Option<Bound<'_, PyAny>>) -> Option<WakeCallback> {
     on_wake.map(|cb| {
         let owned = cb.unbind();
         let wake: WakeCallback = Arc::new(move || {
-            Python::attach(|py| {
+            attach_unless_exiting(|py| {
                 let _ = owned.call0(py);
             });
         });
@@ -499,7 +514,7 @@ impl NativeChannel {
             .flush_with_callback(
                 Duration::from_millis(timeout_ms),
                 Box::new(move |res| {
-                    Python::attach(|py| {
+                    attach_unless_exiting(|py| {
                         let arg: Py<PyAny> = match res {
                             Ok(()) => py.None(),
                             Err(msg) => PyString::new(py, &msg).into_any().unbind(),
@@ -518,7 +533,7 @@ impl NativeChannel {
         self.inner.wait_with_callback(
             timeout,
             Box::new(move |res| {
-                Python::attach(|py| match res {
+                attach_unless_exiting(|py| match res {
                     Ok(code) => {
                         let code_obj: Py<PyAny> = match code {
                             Some(c) => c.into_pyobject(py).unwrap().into_any().unbind(),
@@ -548,7 +563,7 @@ impl NativeChannel {
             Duration::from_millis(graceful_timeout_ms),
             Duration::from_millis(terminate_timeout_ms),
             Box::new(move |code| {
-                Python::attach(|py| {
+                attach_unless_exiting(|py| {
                     let arg: Py<PyAny> = match code {
                         Some(c) => c.into_pyobject(py).unwrap().into_any().unbind(),
                         None => py.None(),
@@ -608,9 +623,11 @@ fn is_windows_batch_path(path: &str) -> bool {
 
 /// Terminates the process groups of all spawned children that may still be running:
 /// `SIGTERM`, then `SIGKILL` after `timeout_ms`. Registered with `atexit`; returns the
-/// number of groups signalled (always 0 on Windows, where job objects do this).
+/// number of groups signalled (always 0 on Windows, where job objects do this). Also stops
+/// the I/O thread from calling into Python: only for interpreter exit.
 #[pyfunction]
 fn terminate_process_groups(py: Python<'_>, timeout_ms: u64) -> usize {
+    EXITING.store(true, Ordering::Release);
     py.detach(|| terminate_all_groups(Duration::from_millis(timeout_ms)))
 }
 
