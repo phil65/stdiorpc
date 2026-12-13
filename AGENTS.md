@@ -4,6 +4,10 @@ Rust core with asyncio bindings for talking to subprocesses over stdio: framing 
 Content-Length) and JSON-RPC 2.0. aclientp, clawd-code-sdk, codexed and pi-agent-sdk build on it, so
 a behaviour change here reaches all of them.
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/stdiorpc/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Commands
 
 ```bash

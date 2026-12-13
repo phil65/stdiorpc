@@ -11,3 +11,7 @@
 .ruff_cache/
 .mypy_cache/
 Cargo.lock
+
+# Docs build (zensical)
+/site/
+/.cache/
