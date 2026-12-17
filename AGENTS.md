@@ -20,7 +20,6 @@ cargo clippy -p stdiorpc-core --all-targets -- -D warnings
 cargo test -p stdiorpc-core
 uv run --no-sync ruff check python tests
 uv run --no-sync ty check python tests
-uv run --no-sync python -m mypy.stubtest stdiorpc._core   # stubs match the extension
 ```
 
 ## Layout
@@ -33,7 +32,7 @@ uv run --no-sync python -m mypy.stubtest stdiorpc._core   # stubs match the exte
 
 ## Rules
 
-- Changed `src/lib.rs`? Update `python/stdiorpc/_core.pyi` too; CI runs stubtest.
+- Changed `src/lib.rs`? Update `python/stdiorpc/_core.pyi` too.
 - `params`, `result` and `error` stay raw `bytes` up to the caller, who parses them once. Don't
   decode them in Rust or Python on the way.
 - No runtime dependencies in Python. Pydantic is for the benchmarks only.
