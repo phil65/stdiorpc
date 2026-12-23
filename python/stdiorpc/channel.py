@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import logging
 import os
@@ -21,10 +22,25 @@ from stdiorpc._core import (
     FRAMING_CONTENT_LENGTH,
     FRAMING_NDJSON,
     NativeChannel,
+    terminate_process_groups,
 )
 from stdiorpc.exceptions import ChannelClosedError
 
 logger = logging.getLogger(__name__)
+
+# How long children get after SIGTERM at interpreter exit before they are SIGKILLed.
+EXIT_GRACE = 2.0
+
+
+def _terminate_children_at_exit() -> None:
+    # Channels still open at exit (the program quit without awaiting `close()`): stop their
+    # process groups. Without this a child that ignores stdin EOF and SIGTERM, or anything
+    # it started, outlives the program (on Linux the direct child only gets PDEATHSIG's
+    # SIGTERM; on macOS nothing). Waits only while a group is still running.
+    terminate_process_groups(int(EXIT_GRACE * 1000))
+
+
+atexit.register(_terminate_children_at_exit)
 
 
 class Framing(IntEnum):
