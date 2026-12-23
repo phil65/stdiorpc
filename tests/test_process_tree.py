@@ -318,7 +318,8 @@ def test_adopted_zombies_do_not_delay_close() -> None:
     assert float(proc.stdout) < 2.0
 
 
-def test_close_in_a_later_exit_hook_returns() -> None:
+@pytest.mark.parametrize("kill_on_exit", [True, False])
+def test_close_in_a_later_exit_hook_ends_the_agent(kill_on_exit: bool) -> None:
     """An exit hook registered before stdiorpc was imported runs after stdiorpc's own."""
     code = textwrap.dedent(
         """
@@ -327,21 +328,75 @@ def test_close_in_a_later_exit_hook_returns() -> None:
         loop = asyncio.new_event_loop()
 
         def cleanup():
-            loop.run_until_complete(asyncio.wait_for(ch.wait(), 5))
-            loop.run_until_complete(asyncio.wait_for(ch.close(), 5))
-            print("closed", flush=True)
+            async def close():
+                try:
+                    await ch.flush(timeout=1.0)
+                except Exception:
+                    pass  # already terminated
+                return await ch.close(graceful_timeout=5.0)
+
+            code = loop.run_until_complete(asyncio.wait_for(close(), 10))
+            print(json.dumps([pid, code, loop.run_until_complete(ch.wait(timeout=1.0))]))
 
         atexit.register(cleanup)
         from stdiorpc import StdioChannel
 
         async def main():
-            ch = StdioChannel.spawn(json.loads(sys.argv[1]))
-            await ch.recv()
-            return ch
+            ch = StdioChannel.spawn(json.loads(sys.argv[1]), kill_on_exit=sys.argv[2] == "True")
+            return ch, json.loads(await ch.recv())
 
-        ch = loop.run_until_complete(main())
+        ch, info = loop.run_until_complete(main())
+        pid = info["pid"]
+        print(json.dumps(info["grandchild"]), flush=True)
         """
     )
-    argv = [sys.executable, "-c", code, json.dumps(_agent("eof"))]
+    argv = [sys.executable, "-c", code, json.dumps(_agent("eof")), str(kill_on_exit)]
     proc = subprocess.run(argv, capture_output=True, text=True, timeout=25)
-    assert proc.stdout == "closed\n", proc.stderr
+    lines = proc.stdout.splitlines()
+    pids = [json.loads(lines[0])] if lines else []
+    try:
+        assert len(lines) == 2, proc.stderr
+        pid, returncode, waited = json.loads(lines[1])
+        pids.append(pid)
+        assert _alive_after([pid], 0.5) == []
+        # Windows and `kill_on_exit=False`: ended by close() (stdin EOF), not by the hook
+        assert returncode == waited == (-signal.SIGTERM if POSIX and kill_on_exit else 0)
+    finally:
+        _kill(pids)
+
+
+@posix_only
+async def test_leftovers_get_sigterm_once(tmp_path) -> None:
+    """A second SIGTERM means "abort" to many programs: it must not cut their cleanup short."""
+    log = tmp_path / "log"
+    grandchild = textwrap.dedent(
+        f"""
+        import signal, sys, time
+        def term(*_):
+            with open({str(log)!r}, "a") as f:
+                f.write("TERM ")
+        signal.signal(signal.SIGTERM, term)
+        sys.stderr.write("ready\\n"); sys.stderr.flush()
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            if (seen := __import__("os").path.exists({str(log)!r})):
+                time.sleep(0.3)
+                break
+        with open({str(log)!r}, "a") as f:
+            f.write("cleaned up")
+        """
+    )
+    agent = textwrap.dedent(
+        """
+        import subprocess, sys, time
+        gc = subprocess.Popen([sys.executable, "-c", sys.argv[1]], stderr=subprocess.PIPE)
+        gc.stderr.readline()
+        print("{}", flush=True)
+        time.sleep(60)
+        """
+    )
+    ch = StdioChannel.spawn([sys.executable, "-c", agent, grandchild])
+    assert await asyncio.wait_for(ch.recv(), 15) is not None
+    await ch.close(graceful_timeout=0.1, terminate_timeout=5.0)
+    assert log.read_text() == "TERM cleaned up"

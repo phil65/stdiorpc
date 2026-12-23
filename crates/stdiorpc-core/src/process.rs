@@ -55,6 +55,9 @@ pub struct ManagedChild {
     /// The sweep `start_sweep` runs in the background, and the group it sweeps.
     #[cfg(unix)]
     sweep: Option<(libc::pid_t, tokio::task::JoinHandle<()>)>,
+    /// The group already got `SIGTERM`: a second one makes many programs abort their cleanup.
+    #[cfg(unix)]
+    terminated: bool,
     /// Set once the child has been reaped: its pid may be reused from then on.
     #[cfg(unix)]
     reaped: bool,
@@ -67,7 +70,10 @@ impl ManagedChild {
     /// Unix, or to the child alone without one; kill on Windows).
     pub fn terminate_graceful(&mut self) {
         #[cfg(unix)]
-        self.signal(libc::SIGTERM);
+        {
+            self.signal(libc::SIGTERM);
+            self.terminated = true;
+        }
         #[cfg(windows)]
         {
             let _ = self.child.start_kill();
@@ -116,7 +122,7 @@ impl ManagedChild {
                     }
                 }
             } else if let Some(group) = self.group.take() {
-                sweep_unix_group(group.pgid, grace).await;
+                sweep_unix_group(group.pgid, grace, self.terminated).await;
                 drop(group);
             }
         }
@@ -132,8 +138,9 @@ impl ManagedChild {
             self.reaped = true;
             if let Some(group) = self.group.take() {
                 let pgid = group.pgid;
+                let terminated = self.terminated;
                 let task = tokio::spawn(async move {
-                    sweep_unix_group(pgid, grace).await;
+                    sweep_unix_group(pgid, grace, terminated).await;
                     drop(group);
                 });
                 self.sweep = Some((pgid, task));
@@ -215,17 +222,19 @@ fn may_signal_group(pgid: libc::pid_t) -> bool {
     pgid > 1 && pgid != unsafe { libc::getpgrp() }
 }
 
-/// `SIGTERM` to the group, poll until it is empty, `SIGKILL` whatever is left after `grace`.
+/// `SIGTERM` to the group (unless it was `terminated` already), poll until it is empty, `SIGKILL` whatever is left after `grace`.
 ///
 /// After the leader has been reaped, the group's id stays reserved as long as any member
 /// is alive (POSIX), so the signals cannot reach an unrelated group; the only window is the
 /// 20 ms between the last member's exit and the next probe.
 #[cfg(unix)]
-async fn sweep_unix_group(pgid: libc::pid_t, grace: Duration) {
+async fn sweep_unix_group(pgid: libc::pid_t, grace: Duration, terminated: bool) {
     if !group_is_alive(pgid) {
         return;
     }
-    signal_group(pgid, libc::SIGTERM);
+    if !terminated {
+        signal_group(pgid, libc::SIGTERM);
+    }
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         tokio::time::sleep(GROUP_POLL).await;
@@ -410,6 +419,8 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
         group,
         #[cfg(unix)]
         sweep: None,
+        #[cfg(unix)]
+        terminated: false,
         #[cfg(unix)]
         reaped: false,
         #[cfg(windows)]

@@ -76,6 +76,22 @@ fn attach_unless_exiting(f: impl FnOnce(Python<'_>)) {
     Python::attach(f);
 }
 
+/// At interpreter exit the I/O thread no longer calls into Python, so a callback given to it
+/// would never run. A later exit hook that still flushes or closes a channel therefore waits
+/// here, on its own thread, for the I/O thread's answer.
+fn wait_for_io<T: Send + 'static>(
+    py: Python<'_>,
+    start: impl FnOnce(Box<dyn FnOnce(T) + Send>) + Send,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    py.detach(move || {
+        start(Box::new(move |answer| {
+            let _ = tx.send(answer);
+        }));
+        rx.recv().ok()
+    })
+}
+
 fn wrap_waker(on_wake: Option<Bound<'_, PyAny>>) -> Option<WakeCallback> {
     on_wake.map(|cb| {
         let owned = cb.unbind();
@@ -509,6 +525,20 @@ impl NativeChannel {
     }
 
     fn flush_async(&self, timeout_ms: u64, on_done: Bound<'_, PyAny>) -> PyResult<()> {
+        if EXITING.load(Ordering::Acquire) {
+            let answer = wait_for_io(on_done.py(), |cb| {
+                // On an error `cb` is dropped: no answer.
+                let _ = self
+                    .inner
+                    .flush_with_callback(Duration::from_millis(timeout_ms), cb);
+            });
+            let error = match answer {
+                Some(result) => result.err(),
+                None => Some("Channel is closed".to_owned()),
+            };
+            on_done.call1((error,))?;
+            return Ok(());
+        }
         let cb = on_done.unbind();
         self.inner
             .flush_with_callback(
@@ -529,8 +559,16 @@ impl NativeChannel {
     #[pyo3(signature = (timeout_ms, on_done))]
     fn wait_async(&self, timeout_ms: Option<u64>, on_done: Bound<'_, PyAny>) {
         if EXITING.load(Ordering::Acquire) {
-            // The I/O thread no longer calls back: answer now, or the caller waits forever.
-            let _ = on_done.call1((self.inner.returncode(), None::<String>));
+            // This blocks the event loop too, so never without a limit.
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(5000));
+            let answer = wait_for_io(on_done.py(), |cb| {
+                self.inner.wait_with_callback(Some(timeout), cb)
+            });
+            let _ = match answer {
+                Some(Err(msg)) => on_done.call1((None::<i32>, msg)),
+                Some(Ok(code)) => on_done.call1((code, None::<String>)),
+                None => on_done.call1((self.inner.returncode(), None::<String>)),
+            };
             return;
         }
         let cb = on_done.unbind();
@@ -563,8 +601,15 @@ impl NativeChannel {
         on_done: Bound<'_, PyAny>,
     ) {
         if EXITING.load(Ordering::Acquire) {
-            // As in `wait_async`; the exit hook has already stopped the process group.
-            let _ = on_done.call1((self.inner.returncode(),));
+            let answer = wait_for_io(on_done.py(), |cb| {
+                self.inner.close_with_callback(
+                    Duration::from_millis(flush_timeout_ms),
+                    Duration::from_millis(graceful_timeout_ms),
+                    Duration::from_millis(terminate_timeout_ms),
+                    cb,
+                )
+            });
+            let _ = on_done.call1((answer.flatten().or(self.inner.returncode()),));
             return;
         }
         let cb = on_done.unbind();
