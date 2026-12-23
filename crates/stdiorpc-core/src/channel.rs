@@ -584,7 +584,7 @@ impl StdioChannelCore {
                             // Like a service manager: once the child is gone, what it left in
                             // its process group is stopped too (this also ends a stdout that a
                             // leftover grandchild kept open).
-                            managed.sweep_group(DEFAULT_GROUP_GRACE).await;
+                            managed.start_sweep(DEFAULT_GROUP_GRACE);
                         }
                         req = &mut close_rx => {
                             closed_lc.store(true, Ordering::Release);
@@ -640,7 +640,7 @@ impl StdioChannelCore {
                             }
                             incoming_lc.push_data([ChannelEvent::Eof { returncode: exit_code }]);
                             if child_exited {
-                                managed.sweep_group(DEFAULT_GROUP_GRACE).await;
+                                managed.start_sweep(DEFAULT_GROUP_GRACE);
                             }
 
                             // Keep watching both child exit (for `wait()`) and explicit `close()`.
@@ -652,6 +652,7 @@ impl StdioChannelCore {
                                         if let Some(wh) = writer_handle.take() {
                                             let _ = tokio::time::timeout(req.flush_timeout, wh).await;
                                         }
+                                        managed.sweep_group(req.terminate_timeout).await;
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                                         }
@@ -668,7 +669,7 @@ impl StdioChannelCore {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                                         }
                                         finish_exit(exit_code, &returncode_lc, &exit_tx);
-                                        managed.sweep_group(DEFAULT_GROUP_GRACE).await;
+                                        managed.start_sweep(DEFAULT_GROUP_GRACE);
                                     }
                                     req = &mut close_rx => {
                                         closed_lc.store(true, Ordering::Release);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import signal
@@ -260,3 +261,87 @@ def test_children_left_open_at_exit_are_terminated() -> None:
         assert _alive_after(pids, 1.0) == []
     finally:
         _kill(pids)
+
+
+@posix_only
+async def test_agent_exit_is_reported_while_its_tree_is_still_ending() -> None:
+    """A leftover that ignores SIGTERM delays neither EOF nor a `close()` with a short timeout."""
+    ch = StdioChannel.spawn(_agent("exit", gc_ignore=True))
+    pids = await _pids(ch)
+    try:
+        start = time.monotonic()
+        assert await asyncio.wait_for(ch.recv(), 10) is None
+        assert time.monotonic() - start < 1.5  # the leftovers get 2 s before SIGKILL
+        start = time.monotonic()
+        await ch.close(terminate_timeout=0.1)
+        assert time.monotonic() - start < 1.0
+        assert _alive_after(pids, 0.5) == []  # and close() still leaves nothing behind
+    finally:
+        _kill(pids)
+
+
+@posix_only
+async def test_dropped_channel_ends_the_tree() -> None:
+    ch = StdioChannel.spawn(_agent("hang", ignore=True, gc_ignore=True))
+    pids = await _pids(ch)
+    try:
+        del ch
+        gc.collect()
+        assert await asyncio.to_thread(_alive_after, pids, 5.0) == []
+    finally:
+        _kill(pids)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="PR_SET_CHILD_SUBREAPER")
+def test_adopted_zombies_do_not_delay_close() -> None:
+    """As PID 1 of a container the program adopts the orphans: nobody else reaps them."""
+    code = textwrap.dedent(
+        """
+        import asyncio, ctypes, json, sys, time
+        from stdiorpc import StdioChannel
+
+        assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+
+        async def main():
+            ch = StdioChannel.spawn(json.loads(sys.argv[1]))
+            await ch.recv()
+            start = time.monotonic()
+            await ch.close(graceful_timeout=5.0, terminate_timeout=4.0)
+            print(time.monotonic() - start)
+
+        asyncio.run(main())
+        """
+    )
+    argv = [sys.executable, "-c", code, json.dumps(_agent("eof"))]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=25)
+    assert proc.returncode == 0, proc.stderr
+    assert float(proc.stdout) < 2.0
+
+
+def test_close_in_a_later_exit_hook_returns() -> None:
+    """An exit hook registered before stdiorpc was imported runs after stdiorpc's own."""
+    code = textwrap.dedent(
+        """
+        import asyncio, atexit, json, sys
+
+        loop = asyncio.new_event_loop()
+
+        def cleanup():
+            loop.run_until_complete(asyncio.wait_for(ch.wait(), 5))
+            loop.run_until_complete(asyncio.wait_for(ch.close(), 5))
+            print("closed", flush=True)
+
+        atexit.register(cleanup)
+        from stdiorpc import StdioChannel
+
+        async def main():
+            ch = StdioChannel.spawn(json.loads(sys.argv[1]))
+            await ch.recv()
+            return ch
+
+        ch = loop.run_until_complete(main())
+        """
+    )
+    argv = [sys.executable, "-c", code, json.dumps(_agent("eof"))]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=25)
+    assert proc.stdout == "closed\n", proc.stderr

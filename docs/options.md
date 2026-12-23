@@ -61,3 +61,5 @@ to the whole process group. All three methods return the exit code.
 ```
 
 A message that is not valid JSON is recorded as a string.
+
+--8<-- "README.md:process-tree"

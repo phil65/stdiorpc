@@ -82,6 +82,8 @@ including the MCP servers, shells and tools an agent starts:
   also ends a stdout that a leftover grandchild kept open.
 - **Interpreter exit:** channels still open (the program quit without awaiting `close()`)
   have their groups terminated by an `atexit` hook: `SIGTERM`, then `SIGKILL` after 2 s.
+  Python runs no `atexit` hooks when a signal ends it (`SIGKILL`, or a `SIGTERM` you don't
+  handle).
 - **Linux:** the child also gets `PR_SET_PDEATHSIG=SIGTERM`, which covers a parent killed
   with `SIGKILL` for the direct child (not for its descendants, and not for a child that
   ignores `SIGTERM`). macOS has no equivalent: a well-behaved child still exits on stdin EOF.

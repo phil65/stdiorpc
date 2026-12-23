@@ -52,6 +52,9 @@ pub struct ManagedChild {
     /// The process group stdiorpc created for the child (`setsid`), until it has been swept.
     #[cfg(unix)]
     group: Option<GroupHandle>,
+    /// The sweep `start_sweep` runs in the background, and the group it sweeps.
+    #[cfg(unix)]
+    sweep: Option<(libc::pid_t, tokio::task::JoinHandle<()>)>,
     /// Set once the child has been reaped: its pid may be reused from then on.
     #[cfg(unix)]
     reaped: bool,
@@ -96,6 +99,7 @@ impl ManagedChild {
     /// Call once the child has exited and been reaped (`child.wait()` returned): the rest of
     /// its process group (processes it started and left behind) gets `SIGTERM`, and
     /// `SIGKILL` after `grace` if it is still there. Runs once; later calls return at once.
+    /// A sweep already running in the background (`start_sweep`) gets `grace` from now on.
     ///
     /// Never signals the caller's own process group, and only a group stdiorpc created
     /// with `setsid`. On Windows the child's job object is terminated (no graceful step).
@@ -103,9 +107,36 @@ impl ManagedChild {
         #[cfg(unix)]
         {
             self.reaped = true;
-            if let Some(group) = self.group.take() {
+            if let Some((pgid, mut task)) = self.sweep.take() {
+                if tokio::time::timeout(grace, &mut task).await.is_err() {
+                    task.abort();
+                    // `Err`: stopped halfway, so the group was still there a moment ago.
+                    if task.await.is_err() {
+                        kill_unix_group(pgid).await;
+                    }
+                }
+            } else if let Some(group) = self.group.take() {
                 sweep_unix_group(group.pgid, grace).await;
                 drop(group);
+            }
+        }
+        #[cfg(not(unix))]
+        self.start_sweep(grace);
+    }
+
+    /// Like `sweep_group`, but in the background: for a child that exited by itself, so that
+    /// leftovers ignoring `SIGTERM` don't hold up its EOF event or a `close()`.
+    pub fn start_sweep(&mut self, grace: Duration) {
+        #[cfg(unix)]
+        {
+            self.reaped = true;
+            if let Some(group) = self.group.take() {
+                let pgid = group.pgid;
+                let task = tokio::spawn(async move {
+                    sweep_unix_group(pgid, grace).await;
+                    drop(group);
+                });
+                self.sweep = Some((pgid, task));
             }
         }
         #[cfg(windows)]
@@ -191,23 +222,43 @@ fn may_signal_group(pgid: libc::pid_t) -> bool {
 /// 20 ms between the last member's exit and the next probe.
 #[cfg(unix)]
 async fn sweep_unix_group(pgid: libc::pid_t, grace: Duration) {
-    if !signal_group(pgid, 0) {
+    if !group_is_alive(pgid) {
         return;
     }
     signal_group(pgid, libc::SIGTERM);
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         tokio::time::sleep(GROUP_POLL).await;
-        if !signal_group(pgid, 0) {
+        if !group_is_alive(pgid) {
             return;
         }
     }
+    kill_unix_group(pgid).await;
+}
+
+#[cfg(unix)]
+async fn kill_unix_group(pgid: libc::pid_t) {
     signal_group(pgid, libc::SIGKILL);
     // Give the kernel a moment so callers that check right after `close()` see them gone.
     let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline && signal_group(pgid, 0) {
+    while Instant::now() < deadline && group_is_alive(pgid) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Whether the group still has members. Only for a group whose leader has been reaped.
+///
+/// Zombies count as members. Orphans are normally reaped by init, but if this process adopts
+/// them (PID 1 of a container, or a subreaper) nobody else does, so reap them here.
+#[cfg(unix)]
+fn group_is_alive(pgid: libc::pid_t) -> bool {
+    if !may_signal_group(pgid) {
+        return false;
+    }
+    // SAFETY: a null status pointer is allowed; only children in the group are reaped, and
+    // the one tokio waits for (the leader) already has been.
+    while unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+    signal_group(pgid, 0)
 }
 
 /// Terminates every process group this process created that may still have members:
@@ -357,6 +408,8 @@ pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
         pid,
         #[cfg(unix)]
         group,
+        #[cfg(unix)]
+        sweep: None,
         #[cfg(unix)]
         reaped: false,
         #[cfg(windows)]

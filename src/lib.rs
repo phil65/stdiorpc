@@ -528,6 +528,11 @@ impl NativeChannel {
 
     #[pyo3(signature = (timeout_ms, on_done))]
     fn wait_async(&self, timeout_ms: Option<u64>, on_done: Bound<'_, PyAny>) {
+        if EXITING.load(Ordering::Acquire) {
+            // The I/O thread no longer calls back: answer now, or the caller waits forever.
+            let _ = on_done.call1((self.inner.returncode(), None::<String>));
+            return;
+        }
         let cb = on_done.unbind();
         let timeout = timeout_ms.map(Duration::from_millis);
         self.inner.wait_with_callback(
@@ -557,6 +562,11 @@ impl NativeChannel {
         terminate_timeout_ms: u64,
         on_done: Bound<'_, PyAny>,
     ) {
+        if EXITING.load(Ordering::Acquire) {
+            // As in `wait_async`; the exit hook has already stopped the process group.
+            let _ = on_done.call1((self.inner.returncode(),));
+            return;
+        }
         let cb = on_done.unbind();
         self.inner.close_with_callback(
             Duration::from_millis(flush_timeout_ms),
