@@ -166,6 +166,22 @@ async def test_pull_mode_and_content_length_lsp() -> None:
 
 
 @unix_only
+async def test_leaving_incoming_keeps_the_messages_not_yet_seen() -> None:
+    client, server = _pipe_pair()
+    async with client, server:
+        requests = [asyncio.create_task(client.request("echo", str(n))) for n in range(3)]
+        while server.stats.frames_in < 3:
+            await asyncio.sleep(0.01)
+        for _ in requests:
+            async for msg in server.incoming():
+                assert isinstance(msg, RpcRequest)
+                server.respond(msg.id, msg.params or b"null")
+                break
+        results = await asyncio.wait_for(asyncio.gather(*requests), timeout=5.0)
+        assert results == [b"0", b"1", b"2"]
+
+
+@unix_only
 async def test_acp_v2_reject_batches_and_strict_ids() -> None:
     a_r, b_w = os.pipe()
     b_r, a_w = os.pipe()

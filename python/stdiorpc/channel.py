@@ -402,9 +402,12 @@ class StdioChannel:
         return batch[0]
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        while batch := await self.recv_batch(64):
-            for frame in batch:
-                yield frame
+        # `recv()` keeps the rest of its batch in the buffer: a batch held here would be lost
+        # when the consumer leaves the loop.
+        while (frame := await self.recv()) is not None:
+            yield frame
+            while self._buffer:
+                yield self._buffer.popleft()
 
     async def wait(self, timeout: float | None = None) -> int | None:
         """Wait for the managed child process to exit (without sending SIGTERM)."""
