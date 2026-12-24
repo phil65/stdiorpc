@@ -475,6 +475,8 @@ pub struct StdioChannelCore {
     exit_rx: watch::Receiver<Option<Option<i32>>>,
     closed: Arc<AtomicBool>,
     close_tx: Mutex<Option<oneshot::Sender<CloseRequest>>>,
+    /// The exit code once the channel is closed, for everyone waiting in `close()`.
+    close_done: Arc<watch::Sender<Option<Option<i32>>>>,
 }
 
 impl StdioChannelCore {
@@ -717,6 +719,7 @@ impl StdioChannelCore {
                 exit_rx,
                 closed,
                 close_tx: Mutex::new(Some(close_tx)),
+                close_done: Arc::new(watch::Sender::new(None)),
             };
             let _ = init_tx.send(Ok(core));
         });
@@ -922,6 +925,7 @@ impl StdioChannelCore {
                 exit_rx,
                 closed,
                 close_tx: Mutex::new(Some(close_tx)),
+                close_done: Arc::new(watch::Sender::new(None)),
             };
             let _ = init_tx.send(Ok(core));
         });
@@ -1073,30 +1077,49 @@ impl StdioChannelCore {
         });
     }
 
+    /// Starts to close the channel, or joins a close that is already running (which keeps its
+    /// timeouts). The returned future ends with the exit code once the channel is closed.
+    fn request_close(
+        &self,
+        flush_timeout: Duration,
+        graceful_timeout: Duration,
+        terminate_timeout: Duration,
+    ) -> impl Future<Output = Option<i32>> + Send + 'static {
+        if let Some(tx) = self.close_tx.lock().unwrap().take() {
+            let (done_tx, done_rx) = oneshot::channel();
+            let req = CloseRequest {
+                flush_timeout,
+                graceful_timeout,
+                terminate_timeout,
+                done: done_tx,
+            };
+            if tx.send(req).is_ok() {
+                let close_done = self.close_done.clone();
+                io_runtime().spawn(async move {
+                    let code = done_rx.await.ok().flatten();
+                    close_done.send_replace(Some(code));
+                });
+            } else {
+                self.close_done.send_replace(Some(self.returncode()));
+            }
+        }
+        let mut done = self.close_done.subscribe();
+        async move {
+            let code = done.wait_for(Option::is_some).await;
+            code.ok().and_then(|code| code.flatten())
+        }
+    }
+
     pub fn close_blocking(
         &self,
         flush_timeout: Duration,
         graceful_timeout: Duration,
         terminate_timeout: Duration,
     ) -> Option<i32> {
-        let tx = self.close_tx.lock().unwrap().take();
-        let Some(tx) = tx else {
-            return self.returncode();
-        };
-        let (done_tx, done_rx) = oneshot::channel();
-        let req = CloseRequest {
-            flush_timeout,
-            graceful_timeout,
-            terminate_timeout,
-            done: done_tx,
-        };
-        if tx.send(req).is_err() {
-            return self.returncode();
-        }
+        let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         io_runtime().spawn(async move {
-            let code = done_rx.await.ok().flatten();
-            let _ = sync_tx.send(code);
+            let _ = sync_tx.send(closed.await);
         });
         sync_rx.recv().ok().flatten()
     }
@@ -1108,26 +1131,8 @@ impl StdioChannelCore {
         terminate_timeout: Duration,
         callback: Box<dyn FnOnce(Option<i32>) + Send>,
     ) {
-        let tx = self.close_tx.lock().unwrap().take();
-        let Some(tx) = tx else {
-            callback(self.returncode());
-            return;
-        };
-        let (done_tx, done_rx) = oneshot::channel();
-        let req = CloseRequest {
-            flush_timeout,
-            graceful_timeout,
-            terminate_timeout,
-            done: done_tx,
-        };
-        if tx.send(req).is_err() {
-            callback(self.returncode());
-            return;
-        }
-        io_runtime().spawn(async move {
-            let code = done_rx.await.ok().flatten();
-            callback(code);
-        });
+        let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
+        io_runtime().spawn(async move { callback(closed.await) });
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {

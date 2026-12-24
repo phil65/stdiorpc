@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -130,6 +131,10 @@ class JsonRpcChannel:
         self._closed_event = asyncio.Event()
         self._eof = False
         self._closed = False
+        self._close_done: asyncio.Future[int | None] = loop.create_future()
+        self._close_timeouts_ms = (0, 0, 0)
+        self._stopping_handlers: set[asyncio.Task[Any]] = set()  # `close()` waits for these
+        self._stopping_timer: asyncio.TimerHandle | None = None
         self._eof_returncode: int | None = None
         self._drain_scheduled = False
 
@@ -479,11 +484,18 @@ class JsonRpcChannel:
                 self._report_handler_error(exc)
             finally:
                 _current_notification.reset(token)
-                self._pending_notifications.pop(done, None)
-                if not done.done():
-                    done.set_result(None)
 
-        self._track_task(self._loop.create_task(_runner(), name=f"stdiorpc.notif.{notif.method}"))
+        def _on_done(_: asyncio.Task[None]) -> None:
+            # Not in `_runner`: a task cancelled before its first step never runs any of it.
+            if inspect.iscoroutine(res):
+                res.close()
+            self._pending_notifications.pop(done, None)
+            if not done.done():
+                done.set_result(None)
+
+        task = self._loop.create_task(_runner(), name=f"stdiorpc.notif.{notif.method}")
+        task.add_done_callback(_on_done)
+        self._track_task(task)
 
     def _spawn_request_handler(self, req: RpcRequest) -> None:
         handler = self._handler
@@ -656,9 +668,11 @@ class JsonRpcChannel:
         return result
 
     async def _wait_notifications(self, pending: set[asyncio.Future[None]]) -> None:
+        # Inside a notification handler, wait only for the notifications before its own: two
+        # handlers that waited for each other would never finish.
         current = _current_notification.get()
-        to_wait = {f for f in pending if f is not current and not f.done()}
-        if to_wait:
+        earlier = itertools.takewhile(lambda f: f is not current, self._pending_notifications)
+        if to_wait := pending.intersection(earlier):
             await asyncio.wait(to_wait)
 
     async def wait_for_notifications(self, select: NotificationFilter | None = None) -> None:
@@ -793,21 +807,42 @@ class JsonRpcChannel:
         graceful_timeout: float = 1.0,
         terminate_timeout: float = 2.0,
     ) -> int | None:
-        """Flush queued frames, cancel active handlers, and cleanly terminate the child."""
-        if self._closed:
-            self._drain_control()
-            return self.returncode
-        self._closed = True
+        """Flush queued frames, cancel active handlers, and cleanly terminate the child.
 
-        # Exclude the calling task so a handler calling `await rpc.close()` never self-cancels.
+        Every call returns the exit code once the channel is closed; the timeouts of the first
+        one apply. Cancelling a call doesn't stop the closing. Handlers get `flush_timeout`
+        seconds to finish.
+        """
         current = asyncio.current_task()
-        to_cancel = [t for t in self._background_tasks if t is not current]
-        for task in to_cancel:
-            task.cancel()
-        if to_cancel:
-            await asyncio.gather(*to_cancel, return_exceptions=True)
+        if not self._closed:
+            self._close_timeouts_ms = (
+                max(1, int(flush_timeout * 1000)),
+                max(1, int(graceful_timeout * 1000)),
+                max(1, int(terminate_timeout * 1000)),
+            )
+            self._closed = True
+            # Exclude the calling task so a handler calling `await rpc.close()` never self-cancels.
+            self._stopping_handlers = {t for t in self._background_tasks if t is not current}
+            for task in self._stopping_handlers:
+                task.cancel()
+                task.add_done_callback(self._on_handler_stopped)
+            self._stopping_timer = self._loop.call_later(flush_timeout, self._close_native)
+        # A handler that calls `close()` while it is being stopped must not wait for itself.
+        self._on_handler_stopped(current)
+        return await asyncio.shield(self._close_done)
 
-        fut: asyncio.Future[int | None] = self._loop.create_future()
+    def _on_handler_stopped(self, task: asyncio.Task[Any] | None) -> None:
+        """Go on with `close()` once it waits for no other handler."""
+        if task is not None:
+            self._stopping_handlers.discard(task)
+        if not self._stopping_handlers and not self._close_done.done():
+            self._close_native()
+
+    def _close_native(self) -> None:
+        """End the child. A repeated call is answered together with the first one."""
+        self._stopping_handlers.clear()
+        if self._stopping_timer is not None:
+            self._stopping_timer.cancel()
 
         def _on_done(code: int | None) -> None:
             def _resolve() -> None:
@@ -818,19 +853,13 @@ class JsonRpcChannel:
                 self._fail_pending_requests()
                 self._incoming_ready.set()
                 self._closed_event.set()
-                if not fut.done():
-                    fut.set_result(code)
+                if not self._close_done.done():
+                    self._close_done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(_resolve)
 
-        self._native.close_async(
-            max(1, int(flush_timeout * 1000)),
-            max(1, int(graceful_timeout * 1000)),
-            max(1, int(terminate_timeout * 1000)),
-            _on_done,
-        )
-        return await asyncio.shield(fut)
+        self._native.close_async(*self._close_timeouts_ms, _on_done)
 
     async def __aenter__(self) -> Self:
         return self

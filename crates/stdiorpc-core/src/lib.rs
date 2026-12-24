@@ -186,6 +186,29 @@ mod integration_tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_second_close_waits_for_the_running_one() {
+        let ch = StdioChannelCore::spawn(
+            base_spawn("sleep", vec!["10".into()]),
+            ChannelConfig::default(),
+            None,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        ch.close_with_callback(
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            Box::new(move |code| tx.send(code).unwrap()),
+        );
+
+        let ms = Duration::from_millis(1);
+        assert_eq!(ch.close_blocking(ms, ms, ms), Some(-libc::SIGTERM));
+        assert_eq!(rx.recv().unwrap(), Some(-libc::SIGTERM));
+        assert_eq!(ch.close_blocking(ms, ms, ms), Some(-libc::SIGTERM));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn close_stdin_allows_half_close_before_reading_output() {
         let (waker, signal) = make_waker();
         let ch = StdioChannelCore::spawn(

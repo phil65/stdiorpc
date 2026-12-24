@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
+from collections.abc import Awaitable
 
 import pytest
 from stdiorpc import (
@@ -118,6 +120,72 @@ async def test_notification_handler_can_issue_request_without_deadlock() -> None
         server.notify("trigger")
         await asyncio.sleep(0.05)
         await client.wait_for_notifications()
+
+
+@unix_only
+async def test_concurrent_notification_handlers_can_issue_requests() -> None:
+    """Handlers wait for the notifications before their own, not for each other."""
+    both_asked = asyncio.Event()
+    finished: list[bytes | None] = []
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        if msg.method == "changed":
+            await client.request("ping", msg.params)
+            finished.append(msg.params)
+
+    async def server_handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        # Answer only once both handlers are waiting, the later one first.
+        if msg.params == b"2":
+            both_asked.set()
+        await both_asked.wait()
+        return b'"pong"'
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": server_handler},
+    )
+    async with client, server:
+        server.notify("changed", b"1")
+        server.notify("changed", b"2")
+        while client.stats.frames_in < 4:  # both notifications, both answers
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(client.wait_for_notifications(), timeout=5.0)
+        assert finished == [b"1", b"2"]
+        assert await asyncio.wait_for(client.request("later"), timeout=5.0) == b'"pong"'
+
+
+@unix_only
+async def test_task_that_outlives_its_notification_handler_keeps_the_ordering() -> None:
+    release_notif = asyncio.Event()
+    answered = asyncio.Event()
+    tasks: list[asyncio.Task[bytes]] = []
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        if msg.method == "start":
+
+            async def later() -> bytes:
+                return await client.request("go", on_answered=lambda *_: answered.set())
+
+            tasks.append(asyncio.create_task(later()))
+        else:
+            await release_notif.wait()
+
+    def server_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        server.notify("update")
+        return b"true"
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": server_handler},
+    )
+    async with client, server:
+        server.notify("start")
+        await asyncio.wait_for(answered.wait(), timeout=5.0)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not tasks[0].done()
+        release_notif.set()
+        assert await asyncio.wait_for(tasks[0], timeout=5.0) == b"true"
 
 
 @unix_only
@@ -310,6 +378,121 @@ async def test_handler_calling_close_does_not_recurse_or_deadlock() -> None:
         await asyncio.wait_for(closed_inside.wait(), timeout=2.0)
         with pytest.raises(ChannelClosedError):
             await server_req
+
+
+@unix_only
+async def test_close_before_a_notification_handler_started_leaves_nothing_waiting() -> None:
+    closing: list[asyncio.Task[int | None]] = []
+    started = False
+
+    def client_handler(msg: RpcRequest | RpcNotification) -> Awaitable[None]:
+        async def handle() -> None:
+            nonlocal started
+            started = True
+
+        # Runs before the task that `handle()` gets, and cancels it.
+        closing.append(asyncio.create_task(client.close()))
+        return handle()
+
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    client = JsonRpcChannel.from_fds(a_r, a_w, handler=client_handler)
+    try:
+        request = asyncio.create_task(client.request("m"))
+        await asyncio.sleep(0)
+        os.write(b_w, b'{"method":"n"}\n{"id":1,"result":true}\n')
+        assert await asyncio.wait_for(request, timeout=5.0) == b"true"
+        await asyncio.wait_for(client.wait_for_notifications(), timeout=5.0)
+        await closing[0]
+        assert not started
+    finally:
+        await client.close()
+        for fd in (a_r, a_w, b_r, b_w):
+            os.close(fd)
+
+
+NOTIFY_AND_HANG = "print('{\"method\":\"n\"}', flush=True); import time; time.sleep(30)"
+
+
+async def test_cancelled_close_still_ends_the_child() -> None:
+    """Also while the channel waits for its handlers, and inside `async with`."""
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(msg: RpcRequest | RpcNotification) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+            await release.wait()
+
+    rpc = JsonRpcChannel.spawn([sys.executable, "-c", NOTIFY_AND_HANG], handler=handler)
+
+    async def use() -> None:
+        async with rpc:
+            await asyncio.Event().wait()
+
+    user = asyncio.create_task(use())
+    await asyncio.wait_for(started.wait(), timeout=10.0)
+    user.cancel()  # leaves the block, `__aexit__` closes
+    await asyncio.wait_for(cancelled.wait(), timeout=5.0)
+    user.cancel()  # interrupts `__aexit__`
+    with pytest.raises(asyncio.CancelledError):
+        await user
+    assert rpc.returncode is None
+
+    calls = [asyncio.create_task(rpc.close()) for _ in range(2)]
+    release.set()
+    codes = await asyncio.wait_for(asyncio.gather(*calls), timeout=10.0)
+    assert codes[0] is not None and codes[0] != 0
+    assert codes == [rpc.returncode] * 2
+    assert await rpc.close() == rpc.returncode
+
+
+async def test_handler_ignoring_its_cancellation_does_not_hold_up_close() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(msg: RpcRequest | RpcNotification) -> None:
+        started.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    rpc = JsonRpcChannel.spawn([sys.executable, "-c", NOTIFY_AND_HANG], handler=handler)
+    await asyncio.wait_for(started.wait(), timeout=10.0)
+    closing = asyncio.create_task(rpc.close(flush_timeout=0.05, graceful_timeout=0.05))
+    try:
+        done, _ = await asyncio.wait({closing}, timeout=10.0)
+        assert done
+        assert closing.result() is not None
+    finally:
+        release.set()
+        await closing
+
+
+async def test_handler_may_call_close_while_it_is_being_stopped() -> None:
+    """It must neither wait for itself nor be waited for."""
+    started = asyncio.Event()
+    codes: list[int | None] = []
+
+    async def handler(msg: RpcRequest | RpcNotification) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            codes.append(await rpc.close())
+
+    rpc = JsonRpcChannel.spawn([sys.executable, "-c", NOTIFY_AND_HANG], handler=handler)
+    await asyncio.wait_for(started.wait(), timeout=10.0)
+    code = await asyncio.wait_for(
+        rpc.close(flush_timeout=60.0, graceful_timeout=0.05), timeout=10.0
+    )
+    await rpc.wait_for_notifications()
+    assert code is not None
+    assert codes == [code]
 
 
 @unix_only

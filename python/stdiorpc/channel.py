@@ -151,6 +151,7 @@ class StdioChannel:
         self._eof_returncode: int | None = None
         self._data_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
+        self._close_done: asyncio.Future[int | None] = loop.create_future()
         self._native.set_waker(_weak_waker(self._on_readable, loop))
         self._drain_control()
 
@@ -442,12 +443,15 @@ class StdioChannel:
         graceful_timeout: float = 1.0,
         terminate_timeout: float = 2.0,
     ) -> int | None:
-        """Flush queued frames, close stdin, and cleanly terminate the child process."""
-        if self._closed:
-            self._drain_control()
-            return self.returncode
+        """Flush queued frames, close stdin, and cleanly terminate the child process.
+
+        Every call returns the exit code once the channel is closed; the timeouts of the first
+        one apply. Cancelling a call doesn't stop the closing.
+        """
+        done = self._close_done
+        if done.done():
+            return done.result()
         self._closed = True
-        fut: asyncio.Future[int | None] = self._loop.create_future()
 
         def _on_done(code: int | None) -> None:
             def _resolve() -> None:
@@ -457,19 +461,20 @@ class StdioChannel:
                     self._eof_returncode = code
                 self._data_ready.set()
                 self._closed_event.set()
-                if not fut.done():
-                    fut.set_result(code)
+                if not done.done():
+                    done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(_resolve)
 
+        # While the channel is closing, a further call here joins the running close.
         self._native.close_async(
             max(1, int(flush_timeout * 1000)),
             max(1, int(graceful_timeout * 1000)),
             max(1, int(terminate_timeout * 1000)),
             _on_done,
         )
-        return await asyncio.shield(fut)
+        return await asyncio.shield(done)
 
     async def __aenter__(self) -> Self:
         return self
