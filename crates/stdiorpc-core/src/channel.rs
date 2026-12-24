@@ -147,13 +147,15 @@ pub struct ChannelStats {
 #[derive(Debug)]
 pub enum ChannelError {
     Closed(String),
+    /// Nothing is lost: the channel stays open and what is queued is still written.
+    Timeout(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for ChannelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Closed(msg) => write!(f, "{msg}"),
+            Self::Closed(msg) | Self::Timeout(msg) => write!(f, "{msg}"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -1014,7 +1016,7 @@ impl StdioChannelCore {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(msg))) => Err(ChannelError::Closed(msg)),
                 Ok(Err(_)) => Err(ChannelError::Closed("Writer stopped".into())),
-                Err(_) => Err(ChannelError::Closed("Flush timed out".into())),
+                Err(_) => Err(ChannelError::Timeout("Flush timed out".into())),
             };
             let _ = tx_done.send(res);
         });
@@ -1026,14 +1028,14 @@ impl StdioChannelCore {
     pub fn flush_with_callback(
         &self,
         timeout: Duration,
-        callback: Box<dyn FnOnce(Result<(), String>) + Send>,
+        callback: Box<dyn FnOnce(Result<(), ChannelError>) + Send>,
     ) -> Result<(), ChannelError> {
         let rx = self.outgoing.push_flush()?;
         io_runtime().spawn(async move {
             let res = match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(inner)) => inner,
-                Ok(Err(_)) => Err("Writer stopped".into()),
-                Err(_) => Err("Flush timed out".into()),
+                Ok(Ok(inner)) => inner.map_err(ChannelError::Closed),
+                Ok(Err(_)) => Err(ChannelError::Closed("Writer stopped".into())),
+                Err(_) => Err(ChannelError::Timeout("Flush timed out".into())),
             };
             callback(res);
         });

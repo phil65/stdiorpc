@@ -4,6 +4,7 @@ from stdiorpc._core import is_windows_batch_path
 from stdiorpc.channel import ChannelStats, Framing, StdioChannel
 from stdiorpc.exceptions import (
     ChannelClosedError,
+    FlushTimeoutError,
     ProcessExitError,
     RpcError,
     StdioError,
@@ -21,6 +22,7 @@ from stdiorpc.rpc import (
 __all__ = [
     "ChannelClosedError",
     "ChannelStats",
+    "FlushTimeoutError",
     "Framing",
     "IncomingRpcMessage",
     "JsonRpcChannel",

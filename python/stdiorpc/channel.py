@@ -24,7 +24,7 @@ from stdiorpc._core import (
     NativeChannel,
     terminate_process_groups,
 )
-from stdiorpc.exceptions import ChannelClosedError
+from stdiorpc.exceptions import ChannelClosedError, FlushTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -345,15 +345,21 @@ class StdioChannel:
             await self.flush(timeout=timeout)
 
     async def flush(self, timeout: float = 5.0) -> None:
-        """Wait until all previously queued frames have been written to the OS pipe."""
+        """Wait until all previously queued frames have been written to the OS pipe.
+
+        Raises `FlushTimeoutError` if the peer doesn't read them in time. They stay queued, so
+        don't send them again.
+        """
         fut: asyncio.Future[None] = self._loop.create_future()
 
-        def _on_done(err: str | None) -> None:
+        def _on_done(err: str | None, timed_out: bool) -> None:
             def _resolve() -> None:
                 if fut.done():
                     return
                 if err is None:
                     fut.set_result(None)
+                elif timed_out:
+                    fut.set_exception(FlushTimeoutError(err))
                 else:
                     fut.set_exception(ChannelClosedError(err))
 

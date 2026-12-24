@@ -84,4 +84,5 @@ changes the method name; `None` turns both off.
 | `StdioError` | base class of all below |
 | `RpcError` | an error response: `code`, `message`, `data` (raw JSON or `None`), `parsed_data()`. Constructors for the standard codes: `invalid_request()`, `method_not_found()`, `invalid_params()`, `internal_error()`, `request_cancelled()` |
 | `ChannelClosedError` | the channel is closed; also a `ConnectionError` |
+| `FlushTimeoutError` | `flush()` ran out of time; also a `TimeoutError`. The channel stays open and the messages stay queued |
 | `ProcessExitError` | a `ChannelClosedError`: the process failed while a request was waiting; has `returncode` and `stderr_tail` |

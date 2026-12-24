@@ -14,9 +14,11 @@ from pathlib import Path
 import pytest
 from stdiorpc import (
     ChannelClosedError,
+    FlushTimeoutError,
     Framing,
     JsonRpcChannel,
     StdioChannel,
+    StdioError,
     is_windows_batch_path,
 )
 
@@ -217,6 +219,51 @@ async def test_send_after_close_raises_channel_closed() -> None:
     await ch.close(terminate_timeout=0.5)
     with pytest.raises(ChannelClosedError):
         ch.send_nowait(b'{"late":true}')
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+@pytest.mark.parametrize("channel_cls", [StdioChannel, JsonRpcChannel])
+async def test_flush_timeout_leaves_the_channel_open(
+    channel_cls: type[StdioChannel | JsonRpcChannel],
+) -> None:
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    ch = channel_cls.from_fds(in_r, out_w)
+    os.close(in_r)
+    os.close(out_w)
+    with open(in_w, "wb"), open(out_r, "rb") as peer:
+        payload = json.dumps("x" * 1_000_000)  # more than fits into the pipe
+        if isinstance(ch, StdioChannel):
+            with pytest.raises(FlushTimeoutError):
+                await ch.send(payload, flush=True, timeout=0.05)
+        else:
+            ch.notify("big", payload)
+        with pytest.raises(FlushTimeoutError) as exc_info:
+            await ch.flush(timeout=0.05)
+        assert isinstance(exc_info.value, StdioError)
+        assert isinstance(exc_info.value, TimeoutError)
+        assert not isinstance(exc_info.value, ChannelClosedError)
+        assert not ch.closed
+        assert ch.is_writable
+
+        # What was queued arrives once the peer reads again.
+        line = asyncio.create_task(asyncio.to_thread(peer.readline))
+        await ch.flush()
+        assert payload.encode() in await line
+        await ch.close()
+        assert await asyncio.to_thread(peer.read) == b""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+async def test_flush_on_a_broken_pipe_raises_channel_closed() -> None:
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    ch = StdioChannel.from_fds(in_r, out_w)
+    for fd in (in_r, in_w, out_r, out_w):
+        os.close(fd)
+    with pytest.raises(ChannelClosedError):
+        await ch.send(b"{}", flush=True)
+    await ch.close()
 
 
 def test_windows_batch_detector() -> None:
