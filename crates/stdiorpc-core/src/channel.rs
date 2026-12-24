@@ -357,7 +357,9 @@ impl IncomingQueue {
                 st.events.push_back(ev);
                 pushed = true;
             }
-            if pushed && !st.data_notified {
+            // EOF is reported even while nobody takes out the frames before it: `wait_closed()`
+            // doesn't need them.
+            if pushed && (st.eof || !st.data_notified) {
                 st.data_notified = true;
                 st.waker.clone()
             } else {

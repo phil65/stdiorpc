@@ -152,7 +152,7 @@ class StdioChannel:
         self._data_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
         self._native.set_waker(_weak_waker(self._on_readable, loop))
-        self._drain_control()
+        self._on_readable()
 
     @classmethod
     def spawn(
@@ -262,6 +262,10 @@ class StdioChannel:
         # frames out of Rust's bounded `IncomingQueue` (preserving OS pipe backpressure).
         self._drain_control()
         self._data_ready.set()
+        # Also without a reader that takes the EOF out of the queue. `closed` is already set
+        # while `close()` is running, which sets the event itself when it is done.
+        if self._native.closed and not self._closed:
+            self._closed_event.set()
 
     def _drain_control(self) -> None:
         for item in self._native.drain_control():
@@ -430,7 +434,11 @@ class StdioChannel:
         return await fut
 
     async def wait_closed(self) -> int | None:
-        """Wait until the peer sends EOF or `close()` completes."""
+        """Wait until the peer sends EOF or `close()` completes.
+
+        This needs no reader, unless the peer writes more than the channel buffers
+        (`max_incoming_frames`, `max_incoming_bytes`).
+        """
         await self._closed_event.wait()
         self._drain_control()
         return self.returncode

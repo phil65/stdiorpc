@@ -303,6 +303,15 @@ async def test_wait_catches_delayed_exit_code_after_stdout_eof() -> None:
     assert ch.returncode == 42
 
 
+@pytest.mark.parametrize("output", ["", '{"n":1}'])
+async def test_wait_closed_returns_at_eof_without_a_reader(output: str) -> None:
+    script = f"import sys; print({output!r}); sys.exit(3)"
+    async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:
+        assert await asyncio.wait_for(ch.wait_closed(), timeout=10.0) == 3
+        # The frame is still there to be read.
+        assert await ch.recv() == (output.encode() or None)
+
+
 async def test_signal_killed_child_reports_negative_signal() -> None:
     ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(10)"])
     code = await ch.close(graceful_timeout=0.05, terminate_timeout=1.0)
