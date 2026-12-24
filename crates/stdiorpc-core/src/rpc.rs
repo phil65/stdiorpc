@@ -120,7 +120,10 @@ pub fn parse_rpc_frame(raw: &[u8]) -> RpcFrame {
         }
     } else if let Some(id_raw) = env.id {
         let id = parse_id(id_raw);
-        if let Some(err_raw) = env.error {
+        // JSON-RPC 1.0 requires `"error": null` in a successful response, and some servers still
+        // send it.
+        let is_error = |err: &&RawValue| err.get() != "null" || env.result.is_none();
+        if let Some(err_raw) = env.error.filter(is_error) {
             RpcFrame::ResponseErr {
                 id,
                 error: err_raw.get().as_bytes().to_vec(),
@@ -320,6 +323,39 @@ mod tests {
         assert_eq!(
             parse_rpc_frame(br#"{"jsonrpc":"2.0","id":2,"method":null}"#),
             RpcFrame::InvalidMethodRequest { id: RpcId::Int(2) }
+        );
+    }
+
+    #[test]
+    fn null_error_next_to_a_result_is_a_success() {
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error": null }"#),
+            RpcFrame::ResponseOk {
+                id: RpcId::Int(1),
+                result: br#"{"ok":true}"#.to_vec(),
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"id":1,"error":null,"result":null}"#),
+            RpcFrame::ResponseOk {
+                id: RpcId::Int(1),
+                result: b"null".to_vec(),
+            }
+        );
+        // JSON-RPC 1.0 errors come with `"result": null`
+        assert_eq!(
+            parse_rpc_frame(br#"{"id":1,"result":null,"error":{"code":1,"message":"no"}}"#),
+            RpcFrame::ResponseErr {
+                id: RpcId::Int(1),
+                error: br#"{"code":1,"message":"no"}"#.to_vec(),
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"id":1,"error":null}"#),
+            RpcFrame::ResponseErr {
+                id: RpcId::Int(1),
+                error: b"null".to_vec(),
+            }
         );
     }
 
