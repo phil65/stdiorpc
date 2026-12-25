@@ -22,6 +22,10 @@ use crate::rpc::{
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const WRITE_BATCH_TARGET: usize = 256 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// More room for control events once the child has ended, so that the rest of a full pipe fits.
+const PIPE_SIZE: usize = 64 * 1024;
+/// While closing, a consumer that takes no control events for so long is gone.
+const CONSUMER_GONE: Duration = Duration::from_millis(500);
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -114,6 +118,15 @@ pub enum ControlEvent {
         reason: SkipReason,
         preview: Vec<u8>,
     },
+}
+
+impl ControlEvent {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Stderr(line) => line.len(),
+            Self::Skipped { preview, .. } => preview.len(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -299,20 +312,41 @@ impl OutgoingQueue {
     }
 }
 
+/// Control events of one kind in the queue.
+#[derive(Debug, Default)]
+struct Backlog {
+    items: usize,
+    bytes: usize,
+}
+
 struct IncomingState {
     events: VecDeque<ChannelEvent>,
     control: VecDeque<ControlEvent>,
     buffered_bytes: usize,
+    stderr_backlog: Backlog,
+    skipped_backlog: Backlog,
     data_notified: bool,
     control_notified: bool,
     eof: bool,
     waker: Option<WakeCallback>,
 }
 
+impl IncomingState {
+    fn backlog_of(&mut self, ev: &ControlEvent) -> &mut Backlog {
+        match ev {
+            ControlEvent::Stderr(_) => &mut self.stderr_backlog,
+            ControlEvent::Skipped { .. } => &mut self.skipped_backlog,
+        }
+    }
+}
+
 struct IncomingQueue {
     state: Mutex<IncomingState>,
     space_notify: Notify,
     discard_data: AtomicBool,
+    child_ended: AtomicBool,
+    closing: AtomicBool,
+    consumer_gone: AtomicBool,
     max_frames: usize,
     max_bytes: usize,
 }
@@ -324,6 +358,8 @@ impl IncomingQueue {
                 events: VecDeque::with_capacity(64),
                 control: VecDeque::with_capacity(16),
                 buffered_bytes: 0,
+                stderr_backlog: Backlog::default(),
+                skipped_backlog: Backlog::default(),
                 data_notified: false,
                 control_notified: false,
                 eof: false,
@@ -331,12 +367,28 @@ impl IncomingQueue {
             }),
             space_notify: Notify::new(),
             discard_data: AtomicBool::new(false),
+            child_ended: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            consumer_gone: AtomicBool::new(false),
             max_frames: max_frames.max(16),
             max_bytes: max_bytes.max(64 * 1024),
         }
     }
 
+    /// What is left in the pipes can be read without waiting for the consumer.
+    fn set_child_ended(&self) {
+        self.child_ended.store(true, Ordering::Release);
+        self.space_notify.notify_waiters();
+    }
+
+    /// Nobody waits for a consumer that is gone any more, so that the child can end by itself.
+    fn set_closing(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.space_notify.notify_waiters();
+    }
+
     fn set_discard_data(&self) {
+        self.set_closing();
         self.discard_data.store(true, Ordering::Release);
         {
             let mut st = self.state.lock().unwrap();
@@ -375,7 +427,35 @@ impl IncomingQueue {
 
     fn has_space(&self) -> bool {
         let st = self.state.lock().unwrap();
-        st.events.len() < self.max_frames && st.buffered_bytes < self.max_bytes
+        st.events.len() < self.max_frames
+            && st.buffered_bytes < self.max_bytes
+            && self.has_control_space(&st.skipped_backlog)
+    }
+
+    fn has_control_space(&self, backlog: &Backlog) -> bool {
+        let extra = if self.child_ended.load(Ordering::Acquire) {
+            PIPE_SIZE
+        } else {
+            0
+        };
+        backlog.items < self.max_frames.saturating_add(extra)
+            && backlog.bytes < self.max_bytes.saturating_add(extra)
+    }
+
+    async fn wait_for_stderr_space(&self) {
+        loop {
+            let notified = self.space_notify.notified();
+            if self.consumer_gone.load(Ordering::Acquire)
+                || self.has_control_space(&self.state.lock().unwrap().stderr_backlog)
+            {
+                return;
+            }
+            if !self.closing.load(Ordering::Acquire) {
+                notified.await;
+            } else if tokio::time::timeout(CONSUMER_GONE, notified).await.is_err() {
+                self.consumer_gone.store(true, Ordering::Release);
+            }
+        }
     }
 
     async fn wait_for_space(&self) {
@@ -426,6 +506,14 @@ impl IncomingQueue {
             let mut st = self.state.lock().unwrap();
             let mut pushed = false;
             for ev in items {
+                let bytes = ev.approx_bytes();
+                let backlog = st.backlog_of(&ev);
+                // Otherwise the readers wait for space.
+                if self.consumer_gone.load(Ordering::Acquire) && !self.has_control_space(backlog) {
+                    continue;
+                }
+                backlog.items += 1;
+                backlog.bytes += bytes;
                 st.control.push_back(ev);
                 pushed = true;
             }
@@ -441,10 +529,26 @@ impl IncomingQueue {
         }
     }
 
-    fn drain_control(&self) -> Vec<ControlEvent> {
-        let mut st = self.state.lock().unwrap();
-        st.control_notified = false;
-        st.control.drain(..).collect()
+    fn drain_control(&self, max_items: usize) -> (Vec<ControlEvent>, bool) {
+        let (out, has_more) = {
+            let mut st = self.state.lock().unwrap();
+            let take = st.control.len().min(max_items.max(1));
+            let out: Vec<ControlEvent> = st.control.drain(..take).collect();
+            for ev in &out {
+                let backlog = st.backlog_of(ev);
+                backlog.items -= 1;
+                backlog.bytes -= ev.approx_bytes();
+            }
+            let has_more = !st.control.is_empty();
+            if !has_more {
+                st.control_notified = false;
+            }
+            (out, has_more)
+        };
+        if !out.is_empty() {
+            self.space_notify.notify_waiters();
+        }
+        (out, has_more)
     }
 
     fn drain_batch(&self, max_items: usize) -> (Vec<ChannelEvent>, bool) {
@@ -466,7 +570,7 @@ impl IncomingQueue {
             (out, has_more, take > 0)
         };
         if freed {
-            self.space_notify.notify_one();
+            self.space_notify.notify_waiters();
         }
         (out, has_more)
     }
@@ -640,6 +744,7 @@ impl StdioChannelCore {
                             // inherited it): record the exit code so `wait()` / `returncode` don't
                             // hang until the pipe closes, and keep reading until EOF or `close()`.
                             child_exited = true;
+                            incoming_lc.set_child_ended();
                             exit_code = res.ok().and_then(exit_status_code);
                             finish_exit(exit_code, &returncode_lc, &exit_tx);
                             // Like a service manager: once the child is gone, what it left in
@@ -713,6 +818,9 @@ impl StdioChannelCore {
                                 exit_code = exit_status_code(s);
                                 finish_exit(exit_code, &returncode_lc, &exit_tx);
                             }
+                            if child_exited {
+                                incoming_lc.set_child_ended();
+                            }
                             if child_exited && let Some(sh) = stderr_handle.take() {
                                 let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
                             }
@@ -729,6 +837,7 @@ impl StdioChannelCore {
                                 if child_exited {
                                     if let Ok(req) = close_rx.await {
                                         closed_lc.store(true, Ordering::Release);
+                                        incoming_lc.set_closing();
                                         outgoing_lc.mark_closing();
                                         if let Some(wh) = writer_handle.take() {
                                             stop_writer(wh, req.flush_timeout, &outgoing_lc).await;
@@ -745,6 +854,7 @@ impl StdioChannelCore {
                                 tokio::select! {
                                     res = managed.child.wait() => {
                                         child_exited = true;
+                                        incoming_lc.set_child_ended();
                                         exit_code = res.ok().and_then(exit_status_code);
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
@@ -754,6 +864,7 @@ impl StdioChannelCore {
                                     }
                                     req = &mut close_rx => {
                                         closed_lc.store(true, Ordering::Release);
+                                        incoming_lc.set_closing();
                                         outgoing_lc.mark_closing();
                                         let (flush_timeout, graceful_timeout, terminate_timeout, done_tx) = match req {
                                             Ok(r) => (r.flush_timeout, r.graceful_timeout, r.terminate_timeout, Some(r.done)),
@@ -1149,9 +1260,13 @@ impl StdioChannelCore {
         self.send_nowait(&payload)
     }
 
-    /// Drains all pending control events (`Stderr`, `Skipped`) independently of data backpressure.
-    pub fn drain_control(&self) -> Vec<ControlEvent> {
-        self.incoming.drain_control()
+    /// Drains up to `max_items` control events (`Stderr`, `Skipped`) independently of data
+    /// backpressure. Returns `(events, has_more)`.
+    ///
+    /// `max_incoming_frames` and `max_incoming_bytes` hold for each of the two kinds, too: if
+    /// nobody drains them, reading pauses, and the child waits as soon as the pipe is full.
+    pub fn drain_control(&self, max_items: usize) -> (Vec<ControlEvent>, bool) {
+        self.incoming.drain_control(max_items)
     }
 
     /// Drains up to `max_items` ready data/EOF events in a single lock acquisition.
@@ -1727,6 +1842,9 @@ async fn run_stderr_reader<R: AsyncRead + Unpin>(
     };
 
     loop {
+        if let Some(sink) = &event_sink {
+            sink.wait_for_stderr_space().await;
+        }
         let n = match stderr.read(&mut read_buf).await {
             Ok(0) => break,
             Ok(n) => n,

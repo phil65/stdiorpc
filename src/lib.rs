@@ -575,13 +575,18 @@ impl NativeChannel {
             .map_err(channel_err_to_py)
     }
 
-    fn drain_control<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let items = self.inner.drain_control();
+    #[pyo3(signature = (max_items=None))]
+    fn drain_control<'py>(
+        &self,
+        py: Python<'py>,
+        max_items: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        let (items, has_more) = self.inner.drain_control(max_items.unwrap_or(usize::MAX));
         let mut py_items = Vec::with_capacity(items.len());
         for ev in items {
             py_items.push(control_to_py(py, ev)?);
         }
-        PyList::new(py, py_items)
+        Ok((PyList::new(py, py_items)?, has_more))
     }
 
     #[pyo3(signature = (max_items=64))]

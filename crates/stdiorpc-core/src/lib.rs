@@ -237,4 +237,36 @@ mod integration_tests {
         }
         assert_eq!(got, Some(br#"{"done":true}"#.to_vec()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_that_nobody_takes_is_limited_and_does_not_hold_up_close() {
+        let ch = StdioChannelCore::spawn(
+            base_spawn(
+                "sh",
+                vec![
+                    "-c".into(),
+                    "lines() { head -c 5000000 /dev/zero | tr '\\0' '\\n' >&2; }; lines; cat; lines"
+                        .into(),
+                ],
+            ),
+            ChannelConfig {
+                emit_stderr_events: true,
+                max_incoming_frames: 100,
+                ..ChannelConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(ch.drain_control(usize::MAX).0.len() < 100 + 8 * 1024);
+
+        let code = ch.close_blocking(
+            Duration::from_millis(100),
+            Duration::from_secs(20),
+            Duration::from_millis(500),
+        );
+        assert_eq!(code, Some(0));
+        assert!(ch.drain_control(usize::MAX).0.len() < 100 + 8 * 1024);
+    }
 }

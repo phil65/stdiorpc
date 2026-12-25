@@ -10,7 +10,7 @@ This page applies to `StdioChannel` and `JsonRpcChannel`.
 | `max_frame_bytes` | 16 MiB | longer messages are skipped |
 | `skip_non_json` | `True` | skip lines that are not JSON, such as log output on stdout |
 | `on_skipped` | `None` | called with the reason and the first bytes of a skipped message |
-| `max_incoming_frames`, `max_incoming_bytes` | 4096, 64 MiB | how much is buffered before reading from the pipe pauses. A `JsonRpcChannel` takes messages out as they arrive, so it rarely gets there |
+| `max_incoming_frames`, `max_incoming_bytes` | 4096, 64 MiB | how much is buffered before reading from the pipe pauses. A `JsonRpcChannel` takes messages out as they arrive, so it rarely gets there. Lines for `on_stderr` and skipped messages have the same limits: a process that writes them faster than the callbacks handle them has to wait |
 | `record_path` | `None` | [record all messages](#recording) to a file |
 
 Only for `spawn()`:

@@ -36,6 +36,7 @@ from stdiorpc._core import (
 )
 from stdiorpc._notifications import NotificationOrder, current_notification
 from stdiorpc.channel import (
+    CONTROL_BATCH,
     ChannelStats,
     Framing,
     _native_closed,
@@ -374,8 +375,10 @@ class JsonRpcChannel:
             on_handler_error=on_handler_error,
         )
 
-    def _drain_control(self) -> None:
-        for item in self._native.drain_control():
+    def _drain_control(self, max_items: int | None = None) -> bool:
+        """Call the callbacks for all events in the queue. Returns whether `max_items` left any."""
+        items, has_more = self._native.drain_control(max_items)
+        for item in items:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
@@ -384,6 +387,7 @@ class JsonRpcChannel:
                     logger.exception("JsonRpcChannel on_stderr callback failed")
             elif tag == EV_SKIPPED:
                 self._handle_skipped_frame(item[1], item[2])
+        return has_more
 
     def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
         if self._on_skipped is not None:
@@ -414,7 +418,7 @@ class JsonRpcChannel:
 
     def _on_readable(self) -> None:
         self._drain_scheduled = False
-        self._drain_control()
+        more_control = self._drain_control(CONTROL_BATCH)
         items, has_more = self._native.drain_batch(128)
         for item in items:
             # One failing message must not lose the rest of the batch (or stall the queue:
@@ -423,7 +427,7 @@ class JsonRpcChannel:
                 self._context.copy().run(self._dispatch_native_event, item)
             except Exception:
                 logger.exception("JsonRpcChannel failed to dispatch an incoming message")
-        if has_more and not self._eof and not self._drain_scheduled:
+        if (more_control or (has_more and not self._eof)) and not self._drain_scheduled:
             self._drain_scheduled = True
             self._loop.call_soon(self._on_readable)
 

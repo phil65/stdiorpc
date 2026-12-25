@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 # How long children get after SIGTERM at interpreter exit before they are SIGKILLed.
 EXIT_GRACE = 2.0
 
+# How many stderr lines and skipped messages are reported before other tasks get their turn.
+CONTROL_BATCH = 128
+
 
 def _terminate_children_at_exit() -> None:
     # Channels still open at exit (the program quit without awaiting `close()`): stop their
@@ -170,6 +173,7 @@ class StdioChannel:
         self._eof = False
         self._closed = False
         self._eof_returncode: int | None = None
+        self._drain_scheduled = False
         self._data_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
         self._close_done: asyncio.Future[int | None] = loop.create_future()
@@ -282,15 +286,24 @@ class StdioChannel:
     def _on_readable(self) -> None:
         # Always drain control events (`stderr`, `skipped`) promptly without pulling data
         # frames out of Rust's bounded `IncomingQueue` (preserving OS pipe backpressure).
-        self._drain_control()
+        self._drain_scheduled = False
+        self._drain_some_control()
         self._data_ready.set()
         # Also without a reader that takes the EOF out of the queue. `closed` is already set
         # while `close()` is running, which sets the event itself when it is done.
         if self._native.closed and not self._closed:
             self._closed_event.set()
 
-    def _drain_control(self) -> None:
-        for item in self._native.drain_control():
+    def _drain_some_control(self) -> None:
+        """Call the callbacks for some events; the others follow when other tasks had a turn."""
+        if self._drain_control(CONTROL_BATCH) and not self._drain_scheduled:
+            self._drain_scheduled = True
+            self._loop.call_soon(self._on_readable)
+
+    def _drain_control(self, max_items: int | None = None) -> bool:
+        """Call the callbacks for all events in the queue. Returns whether `max_items` left any."""
+        items, has_more = self._native.drain_control(max_items)
+        for item in items:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
@@ -302,15 +315,17 @@ class StdioChannel:
                     self._context.copy().run(self._on_skipped, item[1], item[2])
                 except Exception:
                     logger.exception("StdioChannel on_skipped callback failed")
+        return has_more
 
     def _pull_native_frames(self, max_items: int) -> list[bytes]:
-        self._drain_control()
+        self._drain_some_control()
         items, has_more = self._native.drain_batch(max_items)
         out: list[bytes] = []
         for item in items:
             if isinstance(item, bytes):
                 out.append(item)
             elif item[0] == EV_EOF:
+                self._drain_control()
                 self._eof = True
                 self._eof_returncode = item[1]
                 self._closed_event.set()
