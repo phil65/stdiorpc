@@ -63,9 +63,11 @@ async with JsonRpcChannel.spawn([sys.executable, "server.py"]) as rpc:
 
 ## Cancelling
 
-When a task waiting in `request()` is cancelled, `$/cancel_request` is sent with `{"requestId": …}`. When it
-is received, the handler of that request is cancelled and the peer gets error `-32800`. `cancel_method`
-changes the method name; `None` turns both off.
+When a task waiting in `request()` is cancelled, `$/cancel_request` is sent with `{"requestId": …}`
+(or `{"id": …}` when `cancel_method="$/cancelRequest"`, as in LSP). When it is received and a
+`handler` is set, the handler of that request is cancelled and the peer gets error `-32800`; in
+pull mode (`incoming()`), the notification is yielded like any other. `cancel_method` changes the
+method name; `None` turns both off.
 
 ## Protocol options
 

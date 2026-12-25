@@ -410,3 +410,161 @@ async def test_handler_returning_non_bytes_answers_internal_error(use_async: boo
             exc = task.exception()
             assert isinstance(exc, RpcError)
             assert exc.code == -32603
+
+
+@unix_only
+async def test_requests_arriving_during_close_do_not_start_new_handlers() -> None:
+    """Issue #18: requests arriving while close() awaits handler cleanup must be cancelled."""
+    log: list[str] = []
+    started_first = asyncio.Event()
+    cleanup_gate = asyncio.Event()
+
+    async def handler(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest):
+            log.append(f"start:{msg.method}")
+            if msg.method == "first":
+                started_first.set()
+                try:
+                    await asyncio.sleep(5)
+                except asyncio.CancelledError:
+                    log.append("cancelled:first")
+                    await cleanup_gate.wait()
+                    raise
+            log.append(f"finished:{msg.method}")
+            return b'"ok"'
+        return None
+
+    client, server = _pipe_pair(right_kwargs={"handler": handler})
+    try:
+        first = asyncio.create_task(client.request("first"))
+        await asyncio.wait_for(started_first.wait(), timeout=2.0)
+
+        closing = asyncio.create_task(server.close())
+        await asyncio.sleep(0.05)
+
+        late = asyncio.create_task(client.request("write_file"))
+        await asyncio.sleep(0.05)
+        cleanup_gate.set()
+        await closing
+
+        with pytest.raises((RpcError, ChannelClosedError)):
+            await asyncio.wait_for(late, timeout=2.0)
+        assert "start:write_file" not in log
+        assert "finished:write_file" not in log
+    finally:
+        await client.close()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@unix_only
+async def test_unencodable_handler_result_error_and_request_params() -> None:
+    """Issue #22: encoding failures must answer -32603 and must not leak pending requests."""
+    bad_name = os.fsdecode(b"caf\xe9.txt")
+    bad_data: object = {"a": 1}
+
+    async def handler(msg: RpcRequest | RpcNotification) -> object:
+        assert isinstance(msg, RpcRequest)
+        if msg.method == "surrogate_result":
+            return json.dumps([bad_name], ensure_ascii=False)
+        if msg.method == "surrogate_exc":
+            raise ValueError(f"bad name {bad_name}")
+        if msg.method == "bad_data":
+            err: RpcError = RpcError(1, "x")
+            err.data = bad_data  # ty: ignore[invalid-assignment]
+            raise err
+        if msg.method == "huge_code":
+            raise RpcError(1 << 80, "huge")
+        return b'"ok"'
+
+    client, server = _pipe_pair(right_kwargs={"handler": handler})
+    async with client, server:
+        for method in ("surrogate_result", "surrogate_exc", "bad_data", "huge_code"):
+            with pytest.raises(RpcError) as exc_info:
+                await asyncio.wait_for(client.request(method), timeout=2.0)
+            assert exc_info.value.code == -32603
+
+        # Unencodable request params must raise without leaving a dangling pending future.
+        with pytest.raises(UnicodeEncodeError):
+            await client.request("x", f'"{bad_name}"')
+        assert not client._pending_requests
+        assert await client.request("control") == b'"ok"'
+
+
+@unix_only
+async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
+    """Issue #23: pull mode receives cancel, late timeout isn't blocked, LSP uses {'id': ...}."""
+    import time
+
+    # 1) Pull mode: $/cancel_request arrives via incoming() instead of being dropped.
+    client, server = _pipe_pair()
+    async with client, server:
+        seen: list[str] = []
+
+        async def consume() -> None:
+            async for msg in server.incoming():
+                seen.append(msg.method)
+                if len(seen) == 2:
+                    break
+
+        consumer = asyncio.create_task(consume())
+        req = asyncio.create_task(client.request("slow"))
+        await asyncio.sleep(0.05)
+        req.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req
+        await asyncio.wait_for(consumer, timeout=2.0)
+        assert seen == ["slow", "$/cancel_request"]
+
+    # 2) Late cancellation: timeout expiring on the same tick as the response isn't held up by
+    #    a slow notification handler.
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        ch = JsonRpcChannel.from_fds(a_r, a_w, handler=lambda _m: asyncio.sleep(2.0))
+        os.close(a_r)
+        os.close(a_w)
+        a_r = a_w = -1
+        async with ch:
+
+            async def call() -> bytes:
+                async with asyncio.timeout(0.1):
+                    return await ch.request("x")
+
+            start = time.monotonic()
+            task = asyncio.create_task(call())
+            await asyncio.sleep(0.02)
+            os.write(b_w, b'{"jsonrpc":"2.0","method":"n"}\n{"jsonrpc":"2.0","id":1,"result":1}\n')
+            time.sleep(0.15)  # loop is busy so response + timeout expire on the same turn
+            with pytest.raises(TimeoutError):
+                await task
+            assert time.monotonic() - start < 1.0
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+    # 3) LSP cancel format: $/cancelRequest uses {"id": ...} in both directions.
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def lsp_server(msg: RpcRequest | RpcNotification) -> bytes | None:
+        if isinstance(msg, RpcRequest) and msg.method == "textDocument/hover":
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        return b"null"
+
+    lsp_c, lsp_s = _pipe_pair(
+        left_kwargs={"cancel_method": "$/cancelRequest"},
+        right_kwargs={"handler": lsp_server, "cancel_method": "$/cancelRequest"},
+    )
+    async with lsp_c, lsp_s:
+        task = asyncio.create_task(lsp_c.request("textDocument/hover"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(cancelled.wait(), timeout=2.0)

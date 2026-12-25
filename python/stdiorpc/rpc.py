@@ -116,6 +116,7 @@ class JsonRpcChannel:
         self._loop = loop
         self._handler = handler
         self._cancel_method = cancel_method
+        self._cancel_id_key = "id" if cancel_method == "$/cancelRequest" else "requestId"
         self.strict_request_ids = strict_request_ids
         self.reject_batches = reject_batches
         self._on_stderr = on_stderr
@@ -309,16 +310,18 @@ class JsonRpcChannel:
                 self._dispatch_native_event(item)
             except Exception:
                 logger.exception("JsonRpcChannel failed to dispatch an incoming message")
-        if has_more and not self._closed and not self._drain_scheduled:
+        if has_more and not self._eof and not self._drain_scheduled:
             self._drain_scheduled = True
             self._loop.call_soon(self._on_readable)
 
     def _dispatch_native_event(self, item: tuple[Any, ...]) -> None:
         tag = item[0]
         if tag == RPC_NOTIFICATION:
+            if self._closed:
+                return
             method: str = item[2]
             params: bytes | None = item[3]
-            if self._cancel_method and method == self._cancel_method:
+            if self._handler is not None and self._cancel_method and method == self._cancel_method:
                 self._handle_cancel_notification(params)
                 return
             msg = RpcNotification(method=method, params=params)
@@ -347,6 +350,9 @@ class JsonRpcChannel:
             params = item[3]
             if self.strict_request_ids and not _is_valid_id(req_id):
                 self._safe_send_error(None, -32600, "Invalid Request: id must be int or str")
+                return
+            if self._closed:
+                self._safe_send_error(req_id, -32800, "Request cancelled")
                 return
             req = RpcRequest(id=req_id, method=method, params=params)
             if self._handler is not None:
@@ -439,7 +445,7 @@ class JsonRpcChannel:
             return
         if not isinstance(parsed, dict):
             return
-        target_id = parsed.get("requestId")
+        target_id = parsed.get(self._cancel_id_key)
         if not _is_valid_id(target_id):
             return
         # Unknown or already-completed request IDs are ignored per JSON-RPC / ACP spec.
@@ -571,18 +577,55 @@ class JsonRpcChannel:
                 req_id, -32603, f"Internal error: handler returned {type(result).__name__}"
             )
             return
-        with contextlib.suppress(ChannelClosedError):
+        try:
             self.respond(req_id, _to_bytes(result))
+        except ChannelClosedError:
+            pass
+        except Exception as exc:
+            logger.exception("JsonRpcChannel failed to encode/send result for %r", method)
+            self._safe_send_error(req_id, -32603, f"Internal error: {exc}")
 
     def _safe_send_error(
         self,
         request_id: RpcId | None,
         code: int,
         message: str,
-        data: bytes | None = None,
+        data: object = None,
     ) -> None:
-        with contextlib.suppress(ChannelClosedError):
-            self.respond_error(request_id, code, message, data)
+        safe_message = (
+            message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+            if isinstance(message, str)
+            else str(message)
+        )
+        safe_data: bytes | None = None
+        if data is not None:
+            if not isinstance(data, bytes | bytearray | memoryview | str):
+                logger.error(
+                    "JsonRpcChannel error data must be bytes, str or None, got %s",
+                    type(data).__name__,
+                )
+                with contextlib.suppress(Exception):
+                    self.respond_error(
+                        request_id,
+                        -32603,
+                        f"Internal error: invalid error data ({type(data).__name__})",
+                    )
+                return
+            try:
+                safe_data = _to_bytes(data)
+            except Exception:
+                logger.exception("JsonRpcChannel failed to encode error data")
+                with contextlib.suppress(Exception):
+                    self.respond_error(request_id, -32603, "Internal error")
+                return
+        try:
+            self.respond_error(request_id, code, safe_message, safe_data)
+        except ChannelClosedError:
+            pass
+        except Exception:
+            logger.exception("JsonRpcChannel failed to send error response")
+            with contextlib.suppress(Exception):
+                self.respond_error(request_id, -32603, "Internal error")
 
     @property
     def pid(self) -> int | None:
@@ -631,27 +674,32 @@ class JsonRpcChannel:
         """
         if self.closed:
             raise ChannelClosedError("Connection is closed")
+        params_bytes = _to_bytes(params) if params is not None else None
         req_id = self._next_id
         self._next_id += 1
         fut: asyncio.Future[bytes] = self._loop.create_future()
         self._pending_requests[req_id] = fut
         if on_answered is not None:
             self._on_answered[req_id] = on_answered
-        params_bytes = _to_bytes(params) if params is not None else None
         try:
             self._native.send_rpc_request(req_id, method, params_bytes)
         except ConnectionError as exc:
             self._pending_requests.pop(req_id, None)
             self._on_answered.pop(req_id, None)
             raise ChannelClosedError(str(exc)) from exc
+        except BaseException:
+            self._pending_requests.pop(req_id, None)
+            self._on_answered.pop(req_id, None)
+            raise
 
         try:
             result = await fut
         except asyncio.CancelledError:
             self._pending_requests.pop(req_id, None)
             self._on_answered.pop(req_id, None)
+            self._handled_before.pop(req_id, None)
             if self._cancel_method and not self.closed:
-                cancel_params = f'{{"requestId":{req_id}}}'.encode()
+                cancel_params = f'{{"{self._cancel_id_key}":{req_id}}}'.encode()
                 with contextlib.suppress(ConnectionError):
                     self._native.send_rpc_notification(self._cancel_method, cancel_params)
             raise
