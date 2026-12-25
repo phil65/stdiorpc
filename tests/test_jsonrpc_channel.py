@@ -941,3 +941,22 @@ async def test_response_with_integral_float_id_matches_pending_request() -> None
         for fd in (a_r, a_w, b_r, b_w):
             if fd >= 0:
                 os.close(fd)
+
+
+@unix_only
+async def test_request_with_a_fractional_id_can_be_cancelled() -> None:
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+
+    async def handler(_msg: RpcRequest | RpcNotification) -> bytes:
+        await asyncio.sleep(60)
+        return b"1"
+
+    async with JsonRpcChannel.from_fds(b_r, b_w, handler=handler):
+        os.write(a_w, b'{"id":1.5,"method":"m"}\n')
+        os.write(a_w, b'{"method":"$/cancel_request","params":{"requestId":1.5}}\n')
+        raw = await asyncio.wait_for(asyncio.to_thread(os.read, a_r, 4096), timeout=5.0)
+        answer = json.loads(raw)
+        assert (answer["id"], answer["error"]["code"]) == (1.5, -32800)
+    for fd in (a_r, a_w, b_r, b_w):
+        os.close(fd)

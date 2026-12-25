@@ -468,7 +468,8 @@ class JsonRpcChannel:
         if not isinstance(parsed, dict):
             return
         target_id = parsed.get(self._cancel_id_key)
-        if not _is_valid_id(target_id):
+        # Without `strict_request_ids`, 1.5 is an id, too.
+        if not _is_valid_id(target_id) and not isinstance(target_id, float):
             return
         # Unknown or already-completed request IDs are ignored per JSON-RPC / ACP spec.
         entry = self._inflight_handlers.get(target_id)
