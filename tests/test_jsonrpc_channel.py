@@ -860,3 +860,113 @@ async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@pytest.mark.parametrize("framing", [Framing.NDJSON, Framing.CONTENT_LENGTH])
+async def test_skipped_oversized_or_invalid_utf8_response_fails_pending_request(
+    framing: Framing,
+) -> None:
+    """Issue #5: oversized or invalid-UTF-8 responses must fail the matching request, not hang."""
+    if framing == Framing.NDJSON:
+        server = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m: continue\n"
+            "    if m['method'] == 'big': body = b'\"' + b'x' * 500 + b'\"'\n"
+            "    elif m['method'] == 'badutf8': body = b'\"\\xff\"'\n"
+            "    else: body = b'\"ok\"'\n"
+            "    out = b'{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":' % m['id'] + body + b'}\\n'\n"
+            "    sys.stdout.buffer.write(out); sys.stdout.buffer.flush()\n"
+        )
+    else:
+        server = (
+            "import json, sys\n"
+            "buf, out = sys.stdin.buffer, sys.stdout.buffer\n"
+            "while True:\n"
+            "    hdr = b''\n"
+            "    while not hdr.endswith(b'\\r\\n\\r\\n'):\n"
+            "        c = buf.read(1)\n"
+            "        if not c: sys.exit(0)\n"
+            "        hdr += c\n"
+            "    n = int(hdr.decode().split(':')[1].strip())\n"
+            "    m = json.loads(buf.read(n))\n"
+            "    if m['method'] == 'big': body = b'\"' + b'x' * 500 + b'\"'\n"
+            "    elif m['method'] == 'badutf8': body = b'\"\\xff\"'\n"
+            "    else: body = b'\"ok\"'\n"
+            "    msg = b'{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":' % m['id'] + body + b'}'\n"
+            "    out.write(f'Content-Length: {len(msg)}\\r\\n\\r\\n'.encode() + msg)\n"
+            "    out.flush()\n"
+        )
+
+    skipped: list[tuple[str, bytes]] = []
+    async with JsonRpcChannel.spawn(
+        [sys.executable, "-u", "-c", server],
+        framing=framing,
+        max_frame_bytes=256,
+        on_skipped=lambda r, p: skipped.append((r, p)),
+    ) as rpc:
+        assert await rpc.request("small") == b'"ok"'
+        with pytest.raises(RpcError) as big_err:
+            await asyncio.wait_for(rpc.request("big"), timeout=2.0)
+        assert "oversized" in big_err.value.message
+        assert "256" in big_err.value.message
+
+        with pytest.raises(RpcError) as utf8_err:
+            await asyncio.wait_for(rpc.request("badutf8"), timeout=2.0)
+        assert "invalid_utf8" in utf8_err.value.message
+
+        # Connection stays healthy after skipped responses.
+        assert await rpc.request("small") == b'"ok"'
+    assert [r for r, _ in skipped] == ["oversized", "invalid_utf8"]
+
+
+@unix_only
+async def test_unmatched_and_invalid_rpc_responses_are_reported_and_fail_requests() -> None:
+    """Issue #21: non-int response ids hit on_skipped('unknown_id'); invalid responses fail req."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    skipped: list[tuple[str, bytes]] = []
+    try:
+        ch = JsonRpcChannel.from_fds(
+            a_r, a_w, on_skipped=lambda reason, preview: skipped.append((reason, preview))
+        )
+        os.close(a_r)
+        os.close(a_w)
+        a_r = a_w = -1
+
+        async with ch:
+            # 1) Unmatchable responses (id: null error, string id) -> reported as unknown_id
+            os.write(
+                b_w,
+                b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n'
+                b'{"jsonrpc":"2.0","id":"1","result":1}\n',
+            )
+            await asyncio.sleep(0.05)
+            assert [r for r, _ in skipped] == ["unknown_id", "unknown_id"]
+
+            # 2) Invalid responses with known integer id (missing result / NaN) -> fail request
+            req_missing = asyncio.create_task(ch.request("missing"))
+            req_nan = asyncio.create_task(ch.request("nan"))
+            await asyncio.sleep(0.05)
+            os.write(
+                b_w,
+                b'{"jsonrpc":"2.0","id":1}\n'
+                b'{"jsonrpc":"2.0","id":2,"result":NaN}\n',
+            )
+            with pytest.raises(RpcError) as err1:
+                await asyncio.wait_for(req_missing, timeout=2.0)
+            assert err1.value.code == -32603
+            with pytest.raises(RpcError) as err2:
+                await asyncio.wait_for(req_nan, timeout=2.0)
+            assert err2.value.code == -32603
+            assert [r for r, _ in skipped] == [
+                "unknown_id",
+                "unknown_id",
+                "invalid_rpc",
+                "invalid_rpc",
+            ]
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
