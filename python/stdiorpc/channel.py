@@ -100,20 +100,18 @@ def _weak_waker(
 ) -> Callable[[], None]:
     """Build the wake callback Rust calls from its I/O thread, without keeping the channel alive.
 
-    Rust holds the callback as long as the native channel lives. A bound method (or a captured
-    context that may reference the channel) would form a channel -> native channel -> callback ->
-    channel cycle the garbage collector can't see through the extension: a channel dropped without
-    `close()` would never be collected and its child process never terminated.
+    Rust holds the callback as long as the native channel lives. A bound method would form a
+    channel -> native channel -> callback -> channel cycle the garbage collector can't see
+    through the extension: a channel dropped without `close()` would never be collected and
+    its child process never terminated.
     """
     ref = weakref.WeakMethod(on_readable)
 
     def wake() -> None:
         callback = ref()
         if callback is not None:
-            owner = getattr(callback, "__self__", None)
-            ctx: contextvars.Context | None = getattr(owner, "_context", None)
             with contextlib.suppress(RuntimeError):  # loop closed
-                loop.call_soon_threadsafe(callback, context=ctx)
+                loop.call_soon_threadsafe(callback)
 
     return wake
 
@@ -163,6 +161,8 @@ class StdioChannel:
     ) -> None:
         self._native = native
         self._loop = loop
+        # Callbacks see the context variables of the code that opened the channel, as those of
+        # asyncio's transports do. Each gets a copy: what it sets is not for the next one.
         self._context = contextvars.copy_context()
         self._on_stderr = on_stderr
         self._on_skipped = on_skipped
@@ -294,17 +294,17 @@ class StdioChannel:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
-                    self._on_stderr(item[1])
+                    self._context.copy().run(self._on_stderr, item[1])
                 except Exception:
                     logger.exception("StdioChannel on_stderr callback failed")
             elif tag == EV_SKIPPED and self._on_skipped is not None:
                 try:
-                    self._on_skipped(item[1], item[2])
+                    self._context.copy().run(self._on_skipped, item[1], item[2])
                 except Exception:
                     logger.exception("StdioChannel on_skipped callback failed")
 
     def _pull_native_frames(self, max_items: int) -> list[bytes]:
-        self._context.copy().run(self._drain_control)
+        self._drain_control()
         items, has_more = self._native.drain_batch(max_items)
         out: list[bytes] = []
         for item in items:
@@ -458,7 +458,7 @@ class StdioChannel:
                     fut.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve, context=self._context)
+                self._loop.call_soon_threadsafe(_resolve)
 
         timeout_ms = max(1, int(timeout * 1000)) if timeout is not None else None
         self._native.wait_async(timeout_ms, _on_done)
@@ -471,7 +471,7 @@ class StdioChannel:
         (`max_incoming_frames`, `max_incoming_bytes`).
         """
         await self._closed_event.wait()
-        self._context.copy().run(self._drain_control)
+        self._drain_control()
         return self.returncode
 
     async def close(
@@ -504,7 +504,7 @@ class StdioChannel:
                     done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve, context=self._context)
+                self._loop.call_soon_threadsafe(_resolve)
 
         timeouts_ms = (
             max(1, int(flush_timeout * 1000)),

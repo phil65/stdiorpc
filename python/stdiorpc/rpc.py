@@ -188,9 +188,11 @@ class JsonRpcChannel:
     ) -> None:
         self._native = native
         self._loop = loop
-        ctx = contextvars.copy_context()
-        ctx.run(_reset_rpc_context)
-        self._context = ctx
+        # Handlers and callbacks see the context variables of the code that opened the channel,
+        # as those of asyncio's transports do. Each gets a copy: what it sets is not for the next
+        # one. If the opener is a handler of another channel, its request is not theirs.
+        self._context = contextvars.copy_context()
+        self._context.run(_reset_rpc_context)
         self._handler = handler
         self._cancel_method = cancel_method
         self._cancel_id_key = "id" if cancel_method == "$/cancelRequest" else "requestId"
@@ -224,7 +226,7 @@ class JsonRpcChannel:
         self._drain_scheduled = False
 
         self._native.set_waker(_weak_waker(self._on_readable, loop))
-        self._context.copy().run(self._on_readable)
+        self._on_readable()
 
     @classmethod
     def spawn(
@@ -377,7 +379,7 @@ class JsonRpcChannel:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
-                    self._on_stderr(item[1])
+                    self._context.copy().run(self._on_stderr, item[1])
                 except Exception:
                     logger.exception("JsonRpcChannel on_stderr callback failed")
             elif tag == EV_SKIPPED:
@@ -386,7 +388,7 @@ class JsonRpcChannel:
     def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
         if self._on_skipped is not None:
             try:
-                self._on_skipped(reason, preview)
+                self._context.copy().run(self._on_skipped, reason, preview)
             except Exception:
                 logger.exception("JsonRpcChannel on_skipped callback failed")
         elif warn:
@@ -418,12 +420,12 @@ class JsonRpcChannel:
             # One failing message must not lose the rest of the batch (or stall the queue:
             # Rust only wakes us again once we drained it).
             try:
-                self._dispatch_native_event(item)
+                self._context.copy().run(self._dispatch_native_event, item)
             except Exception:
                 logger.exception("JsonRpcChannel failed to dispatch an incoming message")
         if has_more and not self._eof and not self._drain_scheduled:
             self._drain_scheduled = True
-            self._loop.call_soon(self._on_readable, context=self._context)
+            self._loop.call_soon(self._on_readable)
 
     def _dispatch_native_event(self, item: tuple[Any, ...]) -> None:
         tag = item[0]
@@ -959,7 +961,7 @@ class JsonRpcChannel:
                     fut.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve, context=self._context)
+                self._loop.call_soon_threadsafe(_resolve)
 
         timeout_ms = max(1, int(timeout * 1000)) if timeout is not None else None
         self._native.wait_async(timeout_ms, _on_done)
@@ -967,7 +969,7 @@ class JsonRpcChannel:
 
     async def wait_closed(self) -> int | None:
         await self._closed_event.wait()
-        self._context.copy().run(self._drain_control)
+        self._drain_control()
         return self.returncode
 
     async def close(
@@ -1039,7 +1041,7 @@ class JsonRpcChannel:
                     self._close_done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve, context=self._context)
+                self._loop.call_soon_threadsafe(_resolve)
 
         self._native.close_async(*self._close_timeouts_ms, _on_done)
 

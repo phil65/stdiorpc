@@ -681,8 +681,8 @@ impl StdioChannelCore {
                             };
                             outgoing_lc.mark_closing();
                             if let Some(wh) = writer_handle.take() {
- stop_writer(wh, flush_timeout, &outgoing_lc).await;
- }
+                                stop_writer(wh, flush_timeout, &outgoing_lc).await;
+                            }
 
                             let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                             exit_code = status.and_then(exit_status_code);
@@ -731,8 +731,8 @@ impl StdioChannelCore {
                                         closed_lc.store(true, Ordering::Release);
                                         outgoing_lc.mark_closing();
                                         if let Some(wh) = writer_handle.take() {
- stop_writer(wh, req.flush_timeout, &outgoing_lc).await;
- }
+                                            stop_writer(wh, req.flush_timeout, &outgoing_lc).await;
+                                        }
                                         managed.sweep_group(req.terminate_timeout).await;
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
@@ -765,8 +765,8 @@ impl StdioChannelCore {
                                             ),
                                         };
                                         if let Some(wh) = writer_handle.take() {
- stop_writer(wh, flush_timeout, &outgoing_lc).await;
- }
+                                            stop_writer(wh, flush_timeout, &outgoing_lc).await;
+                                        }
                                         let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                                         exit_code = status.and_then(exit_status_code);
                                         if let Some(sh) = stderr_handle.take() {
