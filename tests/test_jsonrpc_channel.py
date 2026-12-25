@@ -155,6 +155,67 @@ async def test_concurrent_notification_handlers_can_issue_requests() -> None:
 
 
 @unix_only
+async def test_request_in_a_notification_handler_waits_for_later_notifications() -> None:
+    """Those that came before the response, as for a request made elsewhere."""
+    log: list[str] = []
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        if msg.method == "start":
+            await client.request("prompt")
+            log.append("answered")
+        else:
+            for _ in range(5):
+                await asyncio.sleep(0)
+            log.append("update handled")
+
+    def server_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        server.notify("update")
+        return b"true"
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": server_handler},
+    )
+    async with client, server:
+        server.notify("start")
+        while client.stats.frames_in < 3:  # "start", "update" and the answer
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(client.wait_for_notifications(), timeout=5.0)
+        assert log == ["update handled", "answered"]
+
+
+@unix_only
+async def test_notification_handlers_do_not_wait_in_a_circle() -> None:
+    """Whatever the order of the answers, also with more than two handlers."""
+    asked: list[bytes | None] = []
+    all_asked = asyncio.Event()
+    finished: list[bytes | None] = []
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        await client.request("ping", msg.params)
+        finished.append(msg.params)
+
+    async def server_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        asked.append(msg.params)
+        if len(asked) == 3:
+            all_asked.set()
+        await all_asked.wait()
+        return b"true"
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": server_handler},
+    )
+    async with client, server:
+        for params in (b"1", b"2", b"3"):
+            server.notify("changed", params)
+        while client.stats.frames_in < 6:
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(client.wait_for_notifications(), timeout=5.0)
+        assert sorted(filter(None, finished)) == [b"1", b"2", b"3"]
+
+
+@unix_only
 async def test_task_that_outlives_its_notification_handler_keeps_the_ordering() -> None:
     release_notif = asyncio.Event()
     answered = asyncio.Event()
@@ -493,6 +554,30 @@ async def test_handler_may_call_close_while_it_is_being_stopped() -> None:
     await rpc.wait_for_notifications()
     assert code is not None
     assert codes == [code]
+
+
+def test_close_from_another_loop_does_not_wait_for_handlers() -> None:
+    """The channel's loop is stopped, a timer or a handler in it would never go on."""
+    started = asyncio.Event()
+
+    async def handler(msg: RpcRequest | RpcNotification) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    async def use() -> JsonRpcChannel:
+        rpc = JsonRpcChannel.spawn([sys.executable, "-c", NOTIFY_AND_HANG], handler=handler)
+        await asyncio.wait_for(started.wait(), timeout=10.0)
+        return rpc
+
+    with asyncio.Runner() as runner:
+        rpc = runner.run(use())
+        with asyncio.Runner() as other:
+            closing = asyncio.wait_for(rpc.close(graceful_timeout=0.05), timeout=10.0)
+            code = other.run(closing)
+        assert code is not None and code != 0
+        assert runner.run(rpc.close()) == code
+        # The handler was cancelled as soon as its loop ran again.
+        runner.run(asyncio.wait_for(rpc.wait_for_notifications(), timeout=5.0))
 
 
 @unix_only

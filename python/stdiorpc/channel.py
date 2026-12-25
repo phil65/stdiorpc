@@ -126,6 +126,23 @@ def _resolve_user(user: str | int | None) -> tuple[int | None, int | None]:
     return entry.pw_uid, entry.pw_gid
 
 
+async def _native_closed(native: NativeChannel, timeouts_ms: tuple[int, int, int]) -> int | None:
+    """Close a channel, or join the running close, from a loop that isn't the channel's."""
+    loop = asyncio.get_running_loop()
+    closed: asyncio.Future[int | None] = loop.create_future()
+
+    def _on_done(code: int | None) -> None:
+        def _resolve() -> None:
+            if not closed.done():
+                closed.set_result(code)
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_resolve)
+
+    native.close_async(*timeouts_ms, _on_done)
+    return await closed
+
+
 class StdioChannel:
     """High-throughput framed stdio transport (NDJSON or LSP Content-Length).
 
@@ -446,7 +463,8 @@ class StdioChannel:
         """Flush queued frames, close stdin, and cleanly terminate the child process.
 
         Every call returns the exit code once the channel is closed; the timeouts of the first
-        one apply. Cancelling a call doesn't stop the closing.
+        one apply. Cancelling a call doesn't stop the closing. Works from any event loop, also
+        when the channel's own loop is closed.
         """
         done = self._close_done
         if done.done():
@@ -467,13 +485,15 @@ class StdioChannel:
             with contextlib.suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(_resolve)
 
-        # While the channel is closing, a further call here joins the running close.
-        self._native.close_async(
+        timeouts_ms = (
             max(1, int(flush_timeout * 1000)),
             max(1, int(graceful_timeout * 1000)),
             max(1, int(terminate_timeout * 1000)),
-            _on_done,
         )
+        # While the channel is closing, a further call here joins the running close.
+        self._native.close_async(*timeouts_ms, _on_done)
+        if asyncio.get_running_loop() is not self._loop:
+            return await _native_closed(self._native, timeouts_ms)
         return await asyncio.shield(done)
 
     async def __aenter__(self) -> Self:
