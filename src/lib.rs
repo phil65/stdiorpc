@@ -49,6 +49,7 @@ fn channel_err_to_py(err: ChannelError) -> PyErr {
         ChannelError::Closed(msg) => PyConnectionError::new_err(msg),
         ChannelError::Timeout(msg) => PyTimeoutError::new_err(msg),
         ChannelError::Forked(msg) => PyRuntimeError::new_err(msg),
+        ChannelError::InvalidJson(msg) => PyValueError::new_err(msg),
         ChannelError::Io(io_err) => {
             if let Some(code) = io_err.raw_os_error() {
                 let msg = io_err.to_string();

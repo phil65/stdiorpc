@@ -215,6 +215,47 @@ async def test_answer_that_cannot_be_encoded(
         assert "data" not in answer["error"]
 
 
+NO_JSON = ["", "ok", '{"a": 1} x', "[NaN]", "{'a': 1}", b'"\xff"']
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("result", NO_JSON)
+async def test_result_that_is_not_json(
+    result: bytes | str, use_async: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def handle_async(_: object) -> bytes | str:
+        return result
+
+    async with _open(handler=handle_async if use_async else lambda _: result) as (_, peer):
+        peer.write({"id": 1, "method": "m"})
+        answer = await peer.read()
+    assert answer["id"] == 1
+    assert answer["error"]["code"] == -32603
+    assert "result must be JSON" in answer["error"]["message"]
+    assert "'m'" in caplog.text
+
+
+@pytest.mark.parametrize("text", NO_JSON)
+async def test_only_json_is_sent(text: bytes | str) -> None:
+    async with _open() as (channel, peer):
+        with pytest.raises(ValueError, match="params must be JSON"):
+            await channel.request("m", text, on_answered=lambda *_: None)
+        assert not channel._pending_requests
+        assert not channel._on_answered
+        with pytest.raises(ValueError, match="params must be JSON"):
+            channel.notify("m", text)
+        with pytest.raises(ValueError, match="result must be JSON"):
+            channel.respond(1, text)
+        with pytest.raises(ValueError, match="data must be JSON"):
+            channel.respond_error(1, -1, "error", text)
+        channel.respond(1, ' {"a":\n[1.5e3, "\\ud83d"]}\n')
+        assert await peer.read() == {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"a": [1500, "\ud83d"]},
+        }
+
+
 async def test_request_that_cannot_be_encoded_leaves_nothing_behind() -> None:
     async with _open() as (channel, _):
         for method, params in (("m", '"\udce9"'), ("\udce9", None)):

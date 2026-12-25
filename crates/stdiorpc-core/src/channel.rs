@@ -194,19 +194,34 @@ pub enum ChannelError {
     Timeout(String),
     /// Shared I/O thread does not exist in a child process created by `fork()`.
     Forked(String),
+    /// The params, result or error data to send are no JSON text. Nothing was sent.
+    InvalidJson(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for ChannelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Closed(msg) | Self::Timeout(msg) | Self::Forked(msg) => write!(f, "{msg}"),
+            Self::Closed(msg) | Self::Timeout(msg) | Self::Forked(msg) | Self::InvalidJson(msg) => {
+                write!(f, "{msg}")
+            }
             Self::Io(err) => write!(f, "{err}"),
         }
     }
 }
 
 impl std::error::Error for ChannelError {}
+
+/// The peer can't read a message with invalid JSON, not even its id, so it would never answer
+/// the request or wait forever for the answer.
+fn check_json(what: &str, json: Option<&[u8]>) -> Result<(), ChannelError> {
+    match json.map(serde_json::from_slice::<&serde_json::value::RawValue>) {
+        Some(Err(err)) => Err(ChannelError::InvalidJson(format!(
+            "{what} must be JSON text: {err}"
+        ))),
+        _ => Ok(()),
+    }
+}
 
 enum OutgoingItem {
     Data {
@@ -1231,6 +1246,7 @@ impl StdioChannelCore {
         method: &str,
         params_json: Option<&[u8]>,
     ) -> Result<(), ChannelError> {
+        check_json("params", params_json)?;
         let payload = encode_rpc_request(id, method, params_json);
         self.send_nowait_with_id(&payload, Some(id.clone()))
     }
@@ -1240,11 +1256,13 @@ impl StdioChannelCore {
         method: &str,
         params_json: Option<&[u8]>,
     ) -> Result<(), ChannelError> {
+        check_json("params", params_json)?;
         let payload = encode_rpc_notification(method, params_json);
         self.send_nowait(&payload)
     }
 
     pub fn send_rpc_response(&self, id: &RpcId, result_json: &[u8]) -> Result<(), ChannelError> {
+        check_json("result", Some(result_json))?;
         let payload = encode_rpc_response(id, result_json);
         self.send_nowait(&payload)
     }
@@ -1256,6 +1274,7 @@ impl StdioChannelCore {
         message: &str,
         data_json: Option<&[u8]>,
     ) -> Result<(), ChannelError> {
+        check_json("data", data_json)?;
         let payload = encode_rpc_error(id, code, message, data_json);
         self.send_nowait(&payload)
     }
