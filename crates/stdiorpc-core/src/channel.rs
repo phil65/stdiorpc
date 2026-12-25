@@ -935,7 +935,8 @@ impl StdioChannelCore {
             .map_err(ChannelError::Io)
     }
 
-    /// Attaches to pre-existing Unix pipe file descriptors (takes ownership of dup'd copies).
+    /// Attaches to pre-existing Unix pipe file descriptors (takes ownership of copies). Pipe ends
+    /// get `O_NONBLOCK`, except for unnamed pipes on Linux, where the channel gets ends of its own.
     #[cfg(unix)]
     pub fn from_raw_fds(
         read_fd: std::os::fd::RawFd,
@@ -985,6 +986,16 @@ impl StdioChannelCore {
         }
         let owned_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_r) };
         let owned_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_w) };
+
+        #[cfg(target_os = "linux")]
+        let (owned_r, owned_w) = if allow_nonblocking_fifo {
+            (
+                reopen_pipe(&owned_r, libc::O_RDONLY).unwrap_or(owned_r),
+                reopen_pipe(&owned_w, libc::O_WRONLY).unwrap_or(owned_w),
+            )
+        } else {
+            (owned_r, owned_w)
+        };
 
         let recorder = match &channel_cfg.record_path {
             Some(path) => Some(Arc::new(
@@ -1951,6 +1962,34 @@ fn is_socket_fd(fd: std::os::fd::RawFd) -> bool {
         return false;
     }
     (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+/// Another end of the same pipe. `O_NONBLOCK` belongs to the end, not to the descriptor, so with a
+/// copied descriptor it would also hold for the caller and for other processes that use the end.
+#[cfg(target_os = "linux")]
+fn reopen_pipe(
+    fd: &std::os::fd::OwnedFd,
+    access_mode: libc::c_int,
+) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    // Not named pipes: a new reader doesn't notice that the last writer is already gone.
+    let target = std::fs::read_link(&path).ok()?;
+    if !target.to_str()?.starts_with("pipe:[") {
+        return None;
+    }
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags & libc::O_ACCMODE != access_mode {
+        return None;
+    }
+    let pipe = std::fs::OpenOptions::new()
+        .read(access_mode == libc::O_RDONLY)
+        .write(access_mode == libc::O_WRONLY)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    pipe.ok().map(Into::into)
 }
 
 #[cfg(unix)]

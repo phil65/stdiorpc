@@ -56,6 +56,26 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     assert json.loads(lines[0])["dir"] in ("in", "out")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+async def test_from_fds_leaves_the_pipes_of_the_caller_blocking() -> None:
+    peer_read, write_fd = os.pipe()
+    read_fd, peer_write = os.pipe()
+    fds = [read_fd, write_fd]
+    async with StdioChannel.from_fds(read_fd, write_fd) as ch:
+        assert [os.get_blocking(fd) for fd in fds] == [True, True]
+        await ch.send('{"n":1}', flush=True)
+        assert os.read(peer_read, 100) == b'{"n":1}\n'
+        os.write(peer_write, b'{"n":2}\n')
+        assert await ch.recv() == b'{"n":2}'
+        for fd in (peer_write, write_fd):
+            os.close(fd)
+        assert await ch.recv() is None
+    assert os.get_blocking(read_fd)
+    assert os.read(peer_read, 100) == b""
+    for fd in (peer_read, read_fd):
+        os.close(fd)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="macOS and Windows have only Unicode names")
 async def test_names_that_are_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Python has them with lone surrogates; the process gets the original bytes."""
