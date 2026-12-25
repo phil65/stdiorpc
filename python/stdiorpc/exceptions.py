@@ -14,6 +14,10 @@ class ChannelClosedError(StdioError, ConnectionError):
     """Raised when sending on or waiting for a closed/disconnected channel."""
 
 
+class FlushTimeoutError(StdioError, TimeoutError):
+    """Raised when queued messages aren't written in time; the channel stays open."""
+
+
 class ProcessExitError(ChannelClosedError):
     """Raised when a managed subprocess exits unexpectedly with captured stderr tail."""
 

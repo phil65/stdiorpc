@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::{
     PyBrokenPipeError, PyConnectionError, PyFileExistsError, PyFileNotFoundError, PyOSError,
-    PyPermissionError, PyValueError,
+    PyPermissionError, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
@@ -45,6 +45,7 @@ fn parse_framing(code: u8) -> PyResult<Framing> {
 fn channel_err_to_py(err: ChannelError) -> PyErr {
     match err {
         ChannelError::Closed(msg) => PyConnectionError::new_err(msg),
+        ChannelError::Timeout(msg) => PyTimeoutError::new_err(msg),
         ChannelError::Io(io_err) => {
             if let Some(code) = io_err.raw_os_error() {
                 let msg = io_err.to_string();
@@ -90,6 +91,18 @@ fn wait_for_io<T: Send + 'static>(
         }));
         rx.recv().ok()
     })
+}
+
+/// The arguments of `flush_async`'s callback: the error message, if any, and whether it is a
+/// timeout.
+fn flush_answer(result: Result<(), ChannelError>) -> (Option<String>, bool) {
+    match result {
+        Ok(()) => (None, false),
+        Err(err) => (
+            Some(err.to_string()),
+            matches!(err, ChannelError::Timeout(_)),
+        ),
+    }
 }
 
 fn wrap_waker(on_wake: Option<Bound<'_, PyAny>>) -> Option<WakeCallback> {
@@ -532,11 +545,9 @@ impl NativeChannel {
                     .inner
                     .flush_with_callback(Duration::from_millis(timeout_ms), cb);
             });
-            let error = match answer {
-                Some(result) => result.err(),
-                None => Some("Channel is closed".to_owned()),
-            };
-            on_done.call1((error,))?;
+            let result =
+                answer.unwrap_or_else(|| Err(ChannelError::Closed("Channel is closed".into())));
+            on_done.call1(flush_answer(result))?;
             return Ok(());
         }
         let cb = on_done.unbind();
@@ -545,11 +556,7 @@ impl NativeChannel {
                 Duration::from_millis(timeout_ms),
                 Box::new(move |res| {
                     attach_unless_exiting(|py| {
-                        let arg: Py<PyAny> = match res {
-                            Ok(()) => py.None(),
-                            Err(msg) => PyString::new(py, &msg).into_any().unbind(),
-                        };
-                        let _ = cb.call1(py, (arg,));
+                        let _ = cb.call1(py, flush_answer(res));
                     });
                 }),
             )

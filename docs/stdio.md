@@ -24,6 +24,9 @@ All three need a running event loop. Leaving the `async with` block closes the c
 | `await ch.flush(timeout=5.0)` | wait until everything queued is written to the pipe |
 | `ch.end_input()` | close the peer's stdin after the queued messages and keep reading |
 
+If the peer doesn't read for `timeout` seconds, `flush()` raises `FlushTimeoutError`, which is also a
+`TimeoutError`. The channel stays open and the messages stay queued: don't send them again.
+
 With NDJSON, line breaks inside a JSON message are replaced by spaces.
 
 ## Receiving
