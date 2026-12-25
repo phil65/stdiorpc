@@ -27,7 +27,7 @@ Only for `spawn()`:
 | `reject_windows_batch` | `True` | refuse to start `.bat` and `.cmd` files on Windows, where arguments could be injected into `cmd.exe` |
 
 The skip reasons are `invalid_utf8`, `non_json`, `oversized`, `invalid_header` (Content-Length) and, in a
-`JsonRpcChannel`, `invalid_rpc`. A program that can't be started raises the usual `OSError`, such as
+`JsonRpcChannel`, `invalid_rpc` and `unknown_id`. A program that can't be started raises the usual `OSError`, such as
 `FileNotFoundError`.
 
 ## State
