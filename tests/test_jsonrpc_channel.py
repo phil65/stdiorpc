@@ -861,3 +861,83 @@ async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@unix_only
+async def test_numeric_and_invalid_request_ids_are_answered() -> None:
+    """Issue #11: big ints, floats, and invalid ids must never be silently dropped."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        # Non-strict mode: big int, fractional, and float ids reach handler; bool id gets -32600.
+        srv = JsonRpcChannel.from_fds(b_r, b_w, handler=lambda m: b'"ok"', strict_request_ids=False)
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            os.write(
+                a_w,
+                b'{"jsonrpc":"2.0","id":1.5,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":2.0,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":true,"method":"ping"}\n',
+            )
+            await asyncio.sleep(0.08)
+            lines = [json.loads(line) for line in os.read(a_r, 8192).decode().strip().splitlines()]
+            assert len(lines) == 4
+            assert lines[0] == {"jsonrpc": "2.0", "id": 1.5, "result": "ok"}
+            assert lines[1] == {"jsonrpc": "2.0", "id": 2.0, "result": "ok"}
+            assert lines[2] == {"jsonrpc": "2.0", "id": 9223372036854775808, "result": "ok"}
+            assert lines[3]["id"] is None
+            assert lines[3]["error"]["code"] == -32600
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+    # Strict mode: arbitrary-size int accepted; floats and bools rejected with -32600.
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        srv = JsonRpcChannel.from_fds(b_r, b_w, handler=lambda m: b'"ok"', strict_request_ids=True)
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            os.write(
+                a_w,
+                b'{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":1.5,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":2.0,"method":"ping"}\n',
+            )
+            await asyncio.sleep(0.08)
+            lines = [json.loads(line) for line in os.read(a_r, 8192).decode().strip().splitlines()]
+            assert len(lines) == 3
+            assert lines[0] == {"jsonrpc": "2.0", "id": 9223372036854775808, "result": "ok"}
+            assert lines[1]["error"]["code"] == -32600
+            assert lines[2]["error"]["code"] == -32600
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+@unix_only
+async def test_response_with_integral_float_id_matches_pending_request() -> None:
+    """Issue #11: a response echoing integer id 1 as 1.0 must resolve the pending request."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        ch = JsonRpcChannel.from_fds(a_r, a_w)
+        os.close(a_r)
+        os.close(a_w)
+        a_r = a_w = -1
+        async with ch:
+            req = asyncio.create_task(ch.request("m"))
+            await asyncio.sleep(0.05)
+            os.write(b_w, b'{"jsonrpc":"2.0","id":1.0,"result":true}\n')
+            assert await asyncio.wait_for(req, timeout=2.0) == b"true"
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)

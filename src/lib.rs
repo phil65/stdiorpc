@@ -9,7 +9,7 @@ use pyo3::exceptions::{
     PyPermissionError, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 use stdiorpc_core::{
     ChannelConfig, ChannelError, ChannelEvent, ControlEvent, DEFAULT_MAX_FRAME_BYTES, Framing,
     RpcFrame, RpcId, SpawnConfig, StdioChannelCore, WakeCallback,
@@ -125,19 +125,52 @@ fn extract_rpc_id(obj: &Bound<'_, PyAny>) -> PyResult<RpcId> {
         return Err(PyValueError::new_err("JSON-RPC id cannot be a bool"));
     }
     if let Ok(i) = obj.cast::<PyInt>() {
-        return Ok(RpcId::Int(i.extract::<i64>()?));
+        if let Ok(n) = i.extract::<i64>() {
+            return Ok(RpcId::Int(n));
+        }
+        return Ok(RpcId::BigInt(i.str()?.to_str()?.to_owned()));
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        let val = f.value();
+        if !val.is_finite() {
+            return Err(PyValueError::new_err(
+                "JSON-RPC id cannot be NaN or infinity",
+            ));
+        }
+        let mut s = format!("{val:?}");
+        if s == "-0.0" {
+            s = "0.0".into();
+        }
+        return Ok(RpcId::Number(s));
     }
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(RpcId::Str(s.to_str()?.to_owned()));
     }
     Err(PyValueError::new_err(
-        "JSON-RPC id must be int, str, or None",
+        "JSON-RPC id must be int, float, str, or None",
     ))
 }
 
 fn rpc_id_to_py(py: Python<'_>, id: &RpcId) -> Py<PyAny> {
     match id {
         RpcId::Int(n) => n.into_pyobject(py).unwrap().into_any().unbind(),
+        RpcId::BigInt(s) => {
+            if let Ok(c) = std::ffi::CString::new(s.as_str()) {
+                // SAFETY: `c` is a valid NUL-terminated decimal integer literal.
+                let ptr =
+                    unsafe { pyo3::ffi::PyLong_FromString(c.as_ptr(), std::ptr::null_mut(), 10) };
+                if !ptr.is_null() {
+                    // SAFETY: `PyLong_FromString` returned a new owned reference.
+                    return unsafe { Bound::from_owned_ptr(py, ptr) }.unbind();
+                }
+                unsafe { pyo3::ffi::PyErr_Clear() };
+            }
+            py.None()
+        }
+        RpcId::Number(s) => s.parse::<f64>().ok().filter(|f| f.is_finite()).map_or_else(
+            || py.None(),
+            |f| f.into_pyobject(py).unwrap().into_any().unbind(),
+        ),
         RpcId::Str(s) => PyString::new(py, s).into_any().unbind(),
         RpcId::Null | RpcId::Invalid => py.None(),
     }

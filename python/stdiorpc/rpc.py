@@ -381,8 +381,12 @@ class JsonRpcChannel:
             return
 
         if tag == RPC_INVALID_ID_REQUEST:
-            if self.strict_request_ids:
-                self._safe_send_error(None, -32600, "Invalid Request: id must be int or str")
+            msg_text = (
+                "Invalid Request: id must be int or str"
+                if self.strict_request_ids
+                else "Invalid Request: invalid id"
+            )
+            self._safe_send_error(None, -32600, msg_text)
             return
 
         if tag == RPC_INVALID_METHOD:
