@@ -605,8 +605,11 @@ impl StdioChannelCore {
                                 ),
                             };
                             outgoing_lc.mark_closing();
-                            if let Some(wh) = writer_handle.take() {
-                                let _ = tokio::time::timeout(flush_timeout, wh).await;
+                            if let Some(mut wh) = writer_handle.take()
+                                && tokio::time::timeout(flush_timeout, &mut wh).await.is_err()
+                            {
+                                wh.abort();
+                                let _ = wh.await;
                             }
 
                             let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
@@ -655,8 +658,11 @@ impl StdioChannelCore {
                                     if let Ok(req) = close_rx.await {
                                         closed_lc.store(true, Ordering::Release);
                                         outgoing_lc.mark_closing();
-                                        if let Some(wh) = writer_handle.take() {
-                                            let _ = tokio::time::timeout(req.flush_timeout, wh).await;
+                                        if let Some(mut wh) = writer_handle.take()
+                                            && tokio::time::timeout(req.flush_timeout, &mut wh).await.is_err()
+                                        {
+                                            wh.abort();
+                                            let _ = wh.await;
                                         }
                                         managed.sweep_group(req.terminate_timeout).await;
                                         if let Some(sh) = stderr_handle.take() {
@@ -689,8 +695,11 @@ impl StdioChannelCore {
                                                 None,
                                             ),
                                         };
-                                        if let Some(wh) = writer_handle.take() {
-                                            let _ = tokio::time::timeout(flush_timeout, wh).await;
+                                        if let Some(mut wh) = writer_handle.take()
+                                            && tokio::time::timeout(flush_timeout, &mut wh).await.is_err()
+                                        {
+                                            wh.abort();
+                                            let _ = wh.await;
                                         }
                                         let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                                         exit_code = status.and_then(exit_status_code);
@@ -812,7 +821,8 @@ impl StdioChannelCore {
             let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
-            let writer_handle = if write_is_fifo {
+            let write_is_socket = is_socket_fd(owned_w.as_raw_fd());
+            let mut writer_handle = if write_is_fifo {
                 if let Err(e) = set_nonblocking(owned_w.as_raw_fd()) {
                     let _ = init_tx.send(Err(e));
                     return;
@@ -829,8 +839,39 @@ impl StdioChannelCore {
                         return;
                     }
                 }
+            } else if is_nonblocking(owned_w.as_raw_fd()) {
+                let std_file = std::fs::File::from(owned_w);
+                // SAFETY: `std_file` owns `owned_w` exclusively and keeps the fd open for the
+                // lifetime of the `AsyncFd`.
+                match unsafe {
+                    tokio::io::unix::AsyncFd::register_with_interest(
+                        std_file,
+                        tokio::io::Interest::WRITABLE,
+                    )
+                } {
+                    Ok(async_fd) => tokio::spawn(run_writer(
+                        AsyncFdWriter {
+                            inner: async_fd,
+                            is_socket: write_is_socket,
+                        },
+                        outgoing.clone(),
+                        stats.clone(),
+                        rec_clone.clone(),
+                    )),
+                    Err(err) => {
+                        let (std_file, _) = err.into_parts();
+                        let file = SocketAwareFileWriter::new(std_file, write_is_socket);
+                        tokio::spawn(run_writer(
+                            file,
+                            outgoing.clone(),
+                            stats.clone(),
+                            rec_clone.clone(),
+                        ))
+                    }
+                }
             } else {
-                let file = tokio::fs::File::from_std(std::fs::File::from(owned_w));
+                let file =
+                    SocketAwareFileWriter::new(std::fs::File::from(owned_w), write_is_socket);
                 tokio::spawn(run_writer(
                     file,
                     outgoing.clone(),
@@ -840,8 +881,10 @@ impl StdioChannelCore {
             };
 
             let (eof_tx, eof_rx) = oneshot::channel::<()>();
+            let mut reader_wake_w: Option<std::os::fd::OwnedFd> = None;
             let reader_handle = if read_is_fifo {
                 if let Err(e) = set_nonblocking(owned_r.as_raw_fd()) {
+                    writer_handle.abort();
                     let _ = init_tx.send(Err(e));
                     return;
                 }
@@ -855,6 +898,7 @@ impl StdioChannelCore {
                         Some(eof_tx),
                     )),
                     Err(e) => {
+                        writer_handle.abort();
                         let _ = init_tx.send(Err(e));
                         return;
                     }
@@ -862,6 +906,15 @@ impl StdioChannelCore {
             } else {
                 // Blocking fd read on a dedicated daemon thread avoids blocking Tokio's pool
                 // and avoids setting O_NONBLOCK on shared stdio descriptors.
+                let (wake_r, wake_w) = match make_wake_pipe() {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        writer_handle.abort();
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                reader_wake_w = Some(wake_w);
                 let std_file = std::fs::File::from(owned_r);
                 let cfg_r = cfg_clone.clone();
                 let inc_r = incoming.clone();
@@ -871,7 +924,9 @@ impl StdioChannelCore {
                     let _ = std::thread::Builder::new()
                         .name("stdiorpc-fd-in".into())
                         .spawn(move || {
-                            run_blocking_reader(std_file, cfg_r, inc_r, stats_r, rec_r, eof_tx);
+                            run_blocking_reader(
+                                std_file, wake_r, cfg_r, inc_r, stats_r, rec_r, eof_tx,
+                            );
                         });
                 })
             };
@@ -885,12 +940,16 @@ impl StdioChannelCore {
                     req = &mut close_rx => {
                         closed_lc.store(true, Ordering::Release);
                         incoming_lc.set_discard_data();
+                        signal_wake_pipe(reader_wake_w.take());
                         let (flush_timeout, done_tx) = match req {
                             Ok(r) => (r.flush_timeout, Some(r.done)),
                             Err(_) => (Duration::from_millis(200), None),
                         };
                         outgoing_lc.mark_closing();
-                        let _ = tokio::time::timeout(flush_timeout, writer_handle).await;
+                        if tokio::time::timeout(flush_timeout, &mut writer_handle).await.is_err() {
+                            writer_handle.abort();
+                            let _ = writer_handle.await;
+                        }
                         reader_handle.abort();
                         if let Some(r) = &rec_lc {
                             r.flush();
@@ -907,11 +966,19 @@ impl StdioChannelCore {
                         }
                         let _ = exit_tx.send(Some(None));
                         incoming_lc.push_data([ChannelEvent::Eof { returncode: None }]);
-                        if let Ok(req) = close_rx.await {
-                            closed_lc.store(true, Ordering::Release);
-                            outgoing_lc.mark_closing();
-                            let _ = tokio::time::timeout(req.flush_timeout, writer_handle).await;
-                            let _ = req.done.send(None);
+                        let (flush_timeout, done_tx) = match close_rx.await {
+                            Ok(r) => (r.flush_timeout, Some(r.done)),
+                            Err(_) => (Duration::from_millis(200), None),
+                        };
+                        closed_lc.store(true, Ordering::Release);
+                        signal_wake_pipe(reader_wake_w.take());
+                        outgoing_lc.mark_closing();
+                        if tokio::time::timeout(flush_timeout, &mut writer_handle).await.is_err() {
+                            writer_handle.abort();
+                            let _ = writer_handle.await;
+                        }
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(None);
                         }
                     }
                 }
@@ -1229,6 +1296,9 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 .bytes_out
                 .fetch_add(batch_buf.len() as u64, Ordering::Relaxed);
             stats.write_batches.fetch_add(1, Ordering::Relaxed);
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
         }
 
         if !flushes.is_empty() {
@@ -1315,6 +1385,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1334,6 +1407,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1346,6 +1422,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
 #[cfg(unix)]
 fn run_blocking_reader(
     mut file: std::fs::File,
+    wake_r: std::os::fd::OwnedFd,
     cfg: ChannelConfig,
     incoming: Arc<IncomingQueue>,
     stats: Arc<AtomicStats>,
@@ -1353,6 +1430,7 @@ fn run_blocking_reader(
     eof_tx: oneshot::Sender<()>,
 ) {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
 
     let mut decoder = FrameDecoder::with_options(
         cfg.framing,
@@ -1366,14 +1444,32 @@ fn run_blocking_reader(
     let rpc_mode = cfg.rpc_mode;
 
     loop {
+        if incoming.is_discarding() {
+            break;
+        }
+        io_runtime().block_on(incoming.wait_for_space());
+        if incoming.is_discarding() {
+            break;
+        }
+        if !wait_readable_or_wake(file.as_raw_fd(), wake_r.as_raw_fd()) {
+            break;
+        }
+        if incoming.is_discarding() {
+            break;
+        }
         let n = match file.read(&mut read_buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted
+                    || err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
         if incoming.is_discarding() {
-            continue;
+            break;
         }
         stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
         decoder.push_with(&read_buf[..n], |item| {
@@ -1390,6 +1486,9 @@ fn run_blocking_reader(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1409,6 +1508,9 @@ fn run_blocking_reader(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1549,6 +1651,21 @@ fn is_fifo_fd(fd: std::os::fd::RawFd) -> bool {
 }
 
 #[cfg(unix)]
+fn is_socket_fd(fd: std::os::fd::RawFd) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return false;
+    }
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+#[cfg(unix)]
+fn is_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_NONBLOCK) != 0
+}
+
+#[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -1558,4 +1675,183 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn make_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [fds[0], fds[1]] {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        set_nonblocking(fd)?;
+    }
+    Ok((r, w))
+}
+
+#[cfg(unix)]
+fn signal_wake_pipe(wake_w: Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsRawFd;
+
+    if let Some(w) = wake_w {
+        let byte: u8 = 1;
+        let _ = unsafe { libc::write(w.as_raw_fd(), (&raw const byte).cast(), 1) };
+        drop(w);
+    }
+}
+
+#[cfg(unix)]
+fn wait_readable_or_wake(read_fd: std::os::fd::RawFd, wake_fd: std::os::fd::RawFd) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if fds[1].revents != 0 {
+            return false;
+        }
+        if fds[0].revents != 0 {
+            return true;
+        }
+    }
+}
+
+/// Async writer over an already-non-blocking Unix descriptor (e.g. an asyncio socket or
+/// non-blocking stdout), waiting on Tokio's reactor instead of failing on `EAGAIN`.
+#[cfg(unix)]
+struct AsyncFdWriter {
+    inner: tokio::io::unix::AsyncFd<std::fs::File>,
+    is_socket: bool,
+}
+
+#[cfg(unix)]
+impl AsyncFdWriter {
+    fn shutdown_socket(&self) {
+        if self.is_socket {
+            use std::os::fd::AsRawFd;
+            let _ = unsafe { libc::shutdown(self.inner.as_raw_fd(), libc::SHUT_WR) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for AsyncFdWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::io::Write;
+        loop {
+            let mut guard = std::task::ready!(self.inner.poll_write_ready(cx))?;
+            match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                Ok(result) => return std::task::Poll::Ready(result),
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.shutdown_socket();
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AsyncFdWriter {
+    fn drop(&mut self) {
+        self.shutdown_socket();
+    }
+}
+
+/// Blocking file/socket writer wrapper that calls `shutdown(SHUT_WR)` on sockets when the write
+/// side finishes or is dropped, so the peer receives EOF even if the read half still holds the fd.
+#[cfg(unix)]
+struct SocketAwareFileWriter {
+    file: tokio::fs::File,
+    raw_fd: std::os::fd::RawFd,
+    is_socket: bool,
+}
+
+#[cfg(unix)]
+impl SocketAwareFileWriter {
+    fn new(std_file: std::fs::File, is_socket: bool) -> Self {
+        use std::os::fd::AsRawFd;
+        let raw_fd = std_file.as_raw_fd();
+        Self {
+            file: tokio::fs::File::from_std(std_file),
+            raw_fd,
+            is_socket,
+        }
+    }
+
+    fn shutdown_socket(&self) {
+        if self.is_socket {
+            let _ = unsafe { libc::shutdown(self.raw_fd, libc::SHUT_WR) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for SocketAwareFileWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.file).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = std::task::ready!(std::pin::Pin::new(&mut self.file).poll_shutdown(cx));
+        self.shutdown_socket();
+        std::task::Poll::Ready(res)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketAwareFileWriter {
+    fn drop(&mut self) {
+        self.shutdown_socket();
+    }
 }
