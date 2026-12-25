@@ -54,6 +54,18 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     assert json.loads(lines[0])["dir"] in ("in", "out")
 
 
+async def test_leaving_async_for_keeps_the_frames_not_yet_seen() -> None:
+    script = "import os; os.write(1, b''.join(b'{\"n\":%d}\\n' % n for n in range(5)))"
+    async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:
+        while ch.stats.frames_in < 5:
+            await asyncio.sleep(0.01)
+        async for frame in ch:
+            assert frame == b'{"n":0}'
+            break
+        assert await ch.recv() == b'{"n":1}'
+        assert [frame async for frame in ch] == [b'{"n":2}', b'{"n":3}', b'{"n":4}']
+
+
 async def test_wire_recorder_writes_one_valid_json_line_per_frame(tmp_path: Path) -> None:
     """Pretty-printed (multi-line) and invalid JSON must not break the JSONL tap."""
     tap = tmp_path / "wire.jsonl"

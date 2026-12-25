@@ -765,9 +765,9 @@ class JsonRpcChannel:
 
     async def incoming(self) -> AsyncIterator[IncomingRpcMessage]:
         """Iterate incoming requests and notifications in pull mode until EOF."""
-        while batch := await self.incoming_batch(64):
-            for msg in batch:
-                yield msg
+        # One at a time: a batch held here would be lost when the consumer leaves the loop.
+        while batch := await self.incoming_batch(1):
+            yield batch[0]
 
     async def wait(self, timeout: float | None = None) -> int | None:
         """Wait for the managed child process to exit (without sending SIGTERM)."""
