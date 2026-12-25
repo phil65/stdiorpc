@@ -76,6 +76,20 @@ class RpcNotification:
     params: bytes | None
 
 
+def _to_json_bytes(data: object) -> bytes:
+    """The bytes of a JSON text. Raises `TypeError` or `ValueError` for anything else."""
+    if not isinstance(data, bytes | bytearray | memoryview | str):
+        # `bytes(42)` would put 42 NUL bytes on the wire
+        raise TypeError(f"Expected JSON as bytes or str, got {type(data).__name__}")
+    raw = _to_bytes(data)
+
+    def reject(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
+
+    json.loads(raw.decode(), parse_constant=reject)
+    return raw
+
+
 @dataclass(slots=True)
 class _InflightRequest:
     task: asyncio.Task[None]
@@ -600,39 +614,20 @@ class JsonRpcChannel:
         message: str,
         data: object = None,
     ) -> None:
-        safe_message = (
-            message.encode("utf-8", errors="backslashreplace").decode("utf-8")
-            if isinstance(message, str)
-            else str(message)
-        )
-        safe_data: bytes | None = None
-        if data is not None:
-            if not isinstance(data, bytes | bytearray | memoryview | str):
-                logger.error(
-                    "JsonRpcChannel error data must be bytes, str or None, got %s",
-                    type(data).__name__,
-                )
-                with contextlib.suppress(Exception):
-                    self.respond_error(
-                        request_id,
-                        -32603,
-                        f"Internal error: invalid error data ({type(data).__name__})",
-                    )
-                return
+        """Send an error, in any case: without an answer, the peer waits forever."""
+        with contextlib.suppress(ChannelClosedError):
             try:
-                safe_data = _to_bytes(data)
+                data_bytes = _to_json_bytes(data) if data is not None else None
+            except (TypeError, ValueError, RecursionError):
+                logger.exception("JsonRpcChannel sends an error without its data")
+                data_bytes = None
+            try:
+                message = message.encode(errors="backslashreplace").decode()
+                self.respond_error(request_id, code, message, data_bytes)
+            except ChannelClosedError:
+                raise
             except Exception:
-                logger.exception("JsonRpcChannel failed to encode error data")
-                with contextlib.suppress(Exception):
-                    self.respond_error(request_id, -32603, "Internal error")
-                return
-        try:
-            self.respond_error(request_id, code, safe_message, safe_data)
-        except ChannelClosedError:
-            pass
-        except Exception:
-            logger.exception("JsonRpcChannel failed to send error response")
-            with contextlib.suppress(Exception):
+                logger.exception("JsonRpcChannel can't send error %r, %r", code, message)
                 self.respond_error(request_id, -32603, "Internal error")
 
     @property

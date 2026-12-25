@@ -773,7 +773,8 @@ async def test_unencodable_handler_result_error_and_request_params() -> None:
         for method in ("surrogate_result", "surrogate_exc", "bad_data", "huge_code"):
             with pytest.raises(RpcError) as exc_info:
                 await asyncio.wait_for(client.request(method), timeout=2.0)
-            assert exc_info.value.code == -32603
+            # Only the data is left out
+            assert exc_info.value.code == (1 if method == "bad_data" else -32603)
 
         # Unencodable request params must raise without leaving a dangling pending future.
         with pytest.raises(UnicodeEncodeError):
