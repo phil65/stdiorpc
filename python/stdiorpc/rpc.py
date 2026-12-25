@@ -29,6 +29,7 @@ from stdiorpc._core import (
     RPC_RESPONSE_OK,
     NativeChannel,
 )
+from stdiorpc._notifications import NotificationOrder, current_notification
 from stdiorpc.channel import (
     ChannelStats,
     Framing,
@@ -48,9 +49,6 @@ NotificationFilter = Callable[[str, bytes | None], bool]
 OnAnsweredCallback = Callable[[bytes | None, RpcError | None], Any]
 WireDirection = Literal["incoming", "outgoing"]
 
-_current_notification: ContextVar[asyncio.Future[None] | None] = ContextVar(
-    "stdiorpc_current_notification", default=None
-)
 current_request_id: ContextVar[RpcId | None] = ContextVar(
     "stdiorpc_current_request_id", default=None
 )
@@ -121,12 +119,9 @@ class JsonRpcChannel:
         self._next_id = 1
         self._pending_requests: dict[int, asyncio.Future[bytes]] = {}
         self._on_answered: dict[int, OnAnsweredCallback] = {}
-        self._handled_before: dict[int, set[asyncio.Future[None]]] = {}
-        self._pending_notifications: dict[asyncio.Future[None], tuple[str, bytes | None]] = {}
-        # Who waits for notification handlers right now (a handler or None), and for which.
-        self._notification_waits: list[
-            tuple[asyncio.Future[None] | None, set[asyncio.Future[None]]]
-        ] = []
+        self._notifications = NotificationOrder(loop)
+        # Request id -> number of the last notification before the answer.
+        self._handled_before: dict[int, int] = {}
         self._inflight_handlers: dict[RpcId, _InflightRequest] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -408,8 +403,8 @@ class JsonRpcChannel:
                 on_answered(result, err)
             except Exception:
                 logger.exception("JsonRpcChannel on_answered callback failed")
-        if self._pending_notifications:
-            self._handled_before[req_id] = set(self._pending_notifications)
+        if self._notifications:
+            self._handled_before[req_id] = self._notifications.received
         if err is not None:
             fut.set_exception(err)
         else:
@@ -475,11 +470,10 @@ class JsonRpcChannel:
         if not inspect.isawaitable(res):
             return
 
-        done: asyncio.Future[None] = self._loop.create_future()
-        self._pending_notifications[done] = (notif.method, notif.params)
+        notification = self._notifications.add(notif.method, notif.params)
 
         async def _runner() -> None:
-            token = _current_notification.set(done)
+            token = current_notification.set(notification)
             try:
                 await res
             except asyncio.CancelledError:
@@ -487,15 +481,13 @@ class JsonRpcChannel:
             except Exception as exc:
                 self._report_handler_error(exc)
             finally:
-                _current_notification.reset(token)
+                current_notification.reset(token)
 
         def _on_done(_: asyncio.Task[None]) -> None:
             # Not in `_runner`: a task cancelled before its first step never runs any of it.
             if inspect.iscoroutine(res):
                 res.close()
-            self._pending_notifications.pop(done, None)
-            if not done.done():
-                done.set_result(None)
+            self._notifications.finish(notification)
 
         task = self._loop.create_task(_runner(), name=f"stdiorpc.notif.{notif.method}")
         task.add_done_callback(_on_done)
@@ -668,43 +660,12 @@ class JsonRpcChannel:
             raise
         finally:
             if (before := self._handled_before.pop(req_id, None)) is not None:
-                await self._wait_notifications(before)
+                await self._notifications.wait(before)
         return result
-
-    async def _wait_notifications(self, pending: set[asyncio.Future[None]]) -> None:
-        current = _current_notification.get()
-        to_wait = {f for f in pending if not f.done()}
-        if current is not None and not current.done():
-            # Leave out the own handler and those that wait for it, directly or through others:
-            # handlers that waited for each other would never finish.
-            blocked = {current}
-            while more := {
-                f
-                for f, waits in self._notification_waits
-                if f is not None and f not in blocked and not f.done() and waits & blocked
-            }:
-                blocked |= more
-            to_wait -= blocked
-        if not to_wait:
-            return
-        entry = (current, to_wait)
-        self._notification_waits.append(entry)
-        try:
-            await asyncio.wait(to_wait)
-        finally:
-            self._notification_waits.remove(entry)
 
     async def wait_for_notifications(self, select: NotificationFilter | None = None) -> None:
         """Wait until matching in-flight notification handlers finish."""
-        if not self._pending_notifications:
-            return
-        selected = {
-            done
-            for done, (method, params) in self._pending_notifications.items()
-            if select is None or select(method, params)
-        }
-        if selected:
-            await self._wait_notifications(selected)
+        await self._notifications.wait(select=select)
 
     def notify(
         self,

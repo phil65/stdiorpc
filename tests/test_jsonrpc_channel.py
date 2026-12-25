@@ -216,6 +216,30 @@ async def test_notification_handlers_do_not_wait_in_a_circle() -> None:
 
 
 @unix_only
+async def test_many_notification_handlers_can_issue_requests() -> None:
+    """They go on in the order of the answers, without each wait looking at all the others."""
+    count = 1000
+    finished: list[bytes | None] = []
+
+    async def client_handler(msg: RpcRequest | RpcNotification) -> None:
+        await client.request("ping", msg.params)
+        finished.append(msg.params)
+
+    client, server = _pipe_pair(
+        left_kwargs={"handler": client_handler},
+        right_kwargs={"handler": lambda msg: b"true"},
+    )
+    params = [str(i).encode() for i in range(count)]
+    async with client, server:
+        for item in params:
+            server.notify("changed", item)
+        while client.stats.frames_in < 2 * count:  # the notifications and the answers
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(client.wait_for_notifications(), timeout=20.0)
+        assert finished == params
+
+
+@unix_only
 async def test_task_that_outlives_its_notification_handler_keeps_the_ordering() -> None:
     release_notif = asyncio.Event()
     answered = asyncio.Event()

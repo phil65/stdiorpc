@@ -60,7 +60,7 @@ async with JsonRpcChannel.spawn([sys.executable, "server.py"]) as rpc:
 - `current_request_id.get()` is the id of the request being handled.
 - `request()` returns only after the handlers of notifications that came before the response are done.
   `await rpc.wait_for_notifications()` waits for those still running. Notification handlers that
-  would wait for each other this way don't: the last one to start waiting goes on.
+  would wait for each other this way take turns: the one whose answer came first goes on.
 
 ## Cancelling
 
