@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,11 +14,11 @@ use tokio::process::{Child, Command};
 
 #[derive(Debug, Clone)]
 pub struct SpawnConfig {
-    pub program: String,
-    pub args: Vec<String>,
+    pub program: OsString,
+    pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
-    pub env: HashMap<String, String>,
-    pub env_remove: Vec<String>,
+    pub env: HashMap<OsString, OsString>,
+    pub env_remove: Vec<OsString>,
     pub clear_env: bool,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -392,12 +393,12 @@ pub fn terminate_all_groups(grace: Duration) -> usize {
 /// tracks the lifetime of the host process rather than a short-lived worker thread.
 pub fn spawn_child(cfg: &SpawnConfig) -> io::Result<ManagedChild> {
     #[cfg(windows)]
-    if cfg.reject_windows_batch && is_windows_batch_path(&cfg.program) {
+    if cfg.reject_windows_batch && is_windows_batch_path(&cfg.program.to_string_lossy()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "Refusing to execute Windows batch script '{}' (cmd.exe argument-injection hazard)",
-                cfg.program
+                cfg.program.display()
             ),
         ));
     }

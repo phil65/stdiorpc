@@ -22,6 +22,7 @@ pub use rpc::{
 mod integration_tests {
     use super::*;
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
@@ -49,7 +50,7 @@ mod integration_tests {
         Vec::new()
     }
 
-    fn base_spawn(program: &str, args: Vec<String>) -> SpawnConfig {
+    fn base_spawn(program: &str, args: Vec<OsString>) -> SpawnConfig {
         SpawnConfig {
             program: program.into(),
             args,

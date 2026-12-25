@@ -56,6 +56,29 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     assert json.loads(lines[0])["dir"] in ("in", "out")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS and Windows have only Unicode names")
+async def test_names_that_are_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python has them with lone surrogates; the process gets the original bytes."""
+    name = os.fsdecode(b"caf\xe9")
+    cwd = tmp_path / name
+    cwd.mkdir()
+    monkeypatch.setenv(name, name)
+    code = (
+        "import json, os, sys\n"
+        "name = sys.argv[1]\n"
+        "print(json.dumps([name, os.path.basename(os.getcwd()), os.environ.get(name)]))"
+    )
+    command = [sys.executable, "-c", code, name]
+    record = cwd / "wire.jsonl"
+    async with StdioChannel.spawn(
+        command, cwd=cwd, env={**os.environ, "X": "1"}, record_path=record
+    ) as ch:
+        assert json.loads(await ch.recv() or b"") == [name, name, name]
+    assert record.exists()
+    async with StdioChannel.spawn(command, cwd=cwd, env={name: None}) as ch:
+        assert json.loads(await ch.recv() or b"") == [name, name, None]
+
+
 async def test_leaving_async_for_keeps_the_frames_not_yet_seen() -> None:
     script = "import os; os.write(1, b''.join(b'{\"n\":%d}\\n' % n for n in range(5)))"
     async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:

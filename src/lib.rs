@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -382,11 +383,11 @@ impl NativeChannel {
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         py: Python<'_>,
-        program: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-        env: Option<HashMap<String, String>>,
-        env_remove: Option<Vec<String>>,
+        program: OsString,
+        args: Vec<OsString>,
+        cwd: Option<PathBuf>,
+        env: Option<HashMap<OsString, OsString>>,
+        env_remove: Option<Vec<OsString>>,
         clear_env: bool,
         uid: Option<u32>,
         gid: Option<u32>,
@@ -398,7 +399,7 @@ impl NativeChannel {
         emit_stderr_events: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         kill_on_exit: bool,
         reject_windows_batch: bool,
         on_wake: Option<Bound<'_, PyAny>>,
@@ -406,7 +407,7 @@ impl NativeChannel {
         let spawn_cfg = SpawnConfig {
             program,
             args,
-            cwd: cwd.map(PathBuf::from),
+            cwd,
             env: env.unwrap_or_default(),
             env_remove: env_remove.unwrap_or_default(),
             clear_env,
@@ -424,7 +425,7 @@ impl NativeChannel {
             emit_stderr_events,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
@@ -455,7 +456,7 @@ impl NativeChannel {
         rpc_mode: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         on_wake: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let channel_cfg = ChannelConfig {
@@ -467,7 +468,7 @@ impl NativeChannel {
             emit_stderr_events: false,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
@@ -502,7 +503,7 @@ impl NativeChannel {
         rpc_mode: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         on_wake: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let channel_cfg = ChannelConfig {
@@ -514,7 +515,7 @@ impl NativeChannel {
             emit_stderr_events: false,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
