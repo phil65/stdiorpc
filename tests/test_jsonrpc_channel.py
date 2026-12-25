@@ -860,3 +860,55 @@ async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@unix_only
+@pytest.mark.parametrize(
+    ("script", "kill_on_exit"),
+    [
+        ("read l; setsid sleep 6 </dev/null & sleep 0.1; exit 3", True),
+        ("read l; sleep 6 & exit 3", False),
+    ],
+)
+async def test_pending_request_fails_when_child_exits_with_lingering_stdout(
+    script: str, kill_on_exit: bool
+) -> None:
+    """Issue #6: pending requests fail with ProcessExitError even if a descendant holds stdout."""
+    rpc = JsonRpcChannel.spawn(["sh", "-c", script], kill_on_exit=kill_on_exit)
+    try:
+        req = asyncio.create_task(rpc.request("initialize"))
+        assert await rpc.wait(timeout=5.0) == 3
+        with pytest.raises(ProcessExitError) as exc_info:
+            await asyncio.wait_for(req, timeout=2.0)
+        assert exc_info.value.returncode == 3
+        assert rpc.closed
+        with pytest.raises(ProcessExitError) as exc_info2:
+            await asyncio.wait_for(rpc.request("again"), timeout=1.0)
+        assert exc_info2.value.returncode == 3
+    finally:
+        await rpc.close(graceful_timeout=0.1, terminate_timeout=0.2)
+
+
+@unix_only
+async def test_request_fails_when_peer_closes_stdin_but_stays_alive() -> None:
+    """Issue #20: a request whose write fails with EPIPE must fail instead of hanging forever."""
+    child = (
+        "import json, os, sys, time\n"
+        "line = sys.stdin.readline()\n"
+        "msg = json.loads(line)\n"
+        "os.close(0)\n"
+        "time.sleep(0.3)\n"
+        "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': 'first'}), flush=True)\n"
+        "time.sleep(5)\n"
+    )
+    rpc = JsonRpcChannel.spawn([sys.executable, "-u", "-c", child])
+    try:
+        # First request IS written and read by the child before it closes stdin.
+        first = asyncio.create_task(rpc.request("first"))
+        await asyncio.sleep(0.15)
+        # Second request hits broken pipe on write; it must fail promptly without failing `first`.
+        with pytest.raises(ChannelClosedError):
+            await asyncio.wait_for(rpc.request("second"), timeout=2.0)
+        assert await asyncio.wait_for(first, timeout=2.0) == b'"first"'
+    finally:
+        await rpc.close(graceful_timeout=0.1, terminate_timeout=0.5)
