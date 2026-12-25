@@ -19,8 +19,10 @@ from typing import Any, Literal, Self, TypeIs
 
 from stdiorpc._core import (
     EV_EOF,
+    EV_PROCESS_EXITED,
     EV_SKIPPED,
     EV_STDERR,
+    EV_WRITE_FAILED,
     RPC_BATCH,
     RPC_INVALID,
     RPC_INVALID_ID_REQUEST,
@@ -203,6 +205,7 @@ class JsonRpcChannel:
         self._incoming_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
         self._eof = False
+        self._process_exited = False
         self._closed = False
         self._close_done: asyncio.Future[int | None] = loop.create_future()
         self._close_timeouts_ms = (0, 0, 0)
@@ -370,6 +373,8 @@ class JsonRpcChannel:
                     logger.exception("JsonRpcChannel on_stderr callback failed")
             elif tag == EV_SKIPPED:
                 self._handle_skipped_frame(item[1], item[2])
+            elif tag == EV_WRITE_FAILED:
+                self._fail_write_requests(item[1], item[2])
 
     def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
         if self._on_skipped is not None:
@@ -488,6 +493,14 @@ class JsonRpcChannel:
                 self._safe_send_error(None, -32600, "Invalid Request: JSON-RPC batches unsupported")
             return
 
+        if tag == EV_PROCESS_EXITED:
+            self._drain_control()
+            self._process_exited = True
+            if item[1] is not None:
+                self._eof_returncode = item[1]
+            self._fail_pending_requests()
+            return
+
         if tag == EV_EOF:
             self._drain_control()
             self._eof = True
@@ -530,6 +543,16 @@ class JsonRpcChannel:
             fut.set_exception(err)
         else:
             fut.set_result(result if result is not None else b"null")
+
+    def _fail_write_requests(self, request_ids: list[Any], error: str) -> None:
+        exc = ChannelClosedError(error)
+        for req_id in request_ids:
+            if not isinstance(req_id, int) or isinstance(req_id, bool):
+                continue
+            fut = self._pending_requests.pop(req_id, None)
+            self._on_answered.pop(req_id, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
 
     def _fail_pending_requests(self) -> None:
         if not self._pending_requests:
@@ -738,7 +761,7 @@ class JsonRpcChannel:
 
     @property
     def closed(self) -> bool:
-        return self._closed or self._eof or self._native.closed
+        return self._closed or self._eof or self._process_exited or self._native.closed
 
     @property
     def is_writable(self) -> bool:
@@ -773,6 +796,14 @@ class JsonRpcChannel:
         synchronously if the awaiting task is cancelled.
         """
         if self.closed:
+            if self._process_exited:
+                code = self.returncode
+                if code is not None and code != 0:
+                    raise ProcessExitError(
+                        "Peer exited",
+                        returncode=code,
+                        stderr_tail=self.stderr_tail,
+                    )
             raise ChannelClosedError("Connection is closed")
         params_bytes = _to_bytes(params) if params is not None else None
         req_id = self._next_id
