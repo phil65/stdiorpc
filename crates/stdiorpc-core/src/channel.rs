@@ -37,10 +37,11 @@ fn exit_status_code(status: ExitStatus) -> Option<i32> {
     }
 }
 
-/// Dedicated single-threaded Tokio reactor shared by all channels in the process.
-pub fn io_runtime() -> &'static tokio::runtime::Handle {
-    static HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
-    HANDLE.get_or_init(|| {
+static IO_RUNTIME: OnceLock<(u32, tokio::runtime::Handle)> = OnceLock::new();
+
+fn io_runtime_entry() -> &'static (u32, tokio::runtime::Handle) {
+    IO_RUNTIME.get_or_init(|| {
+        let pid = std::process::id();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("stdiorpc-io".into())
@@ -54,8 +55,27 @@ pub fn io_runtime() -> &'static tokio::runtime::Handle {
                 rt.block_on(std::future::pending::<()>());
             })
             .expect("failed to spawn stdiorpc-io thread");
-        rx.recv().expect("stdiorpc-io thread failed to initialize")
+        let handle = rx.recv().expect("stdiorpc-io thread failed to initialize");
+        (pid, handle)
     })
+}
+
+/// Dedicated single-threaded Tokio reactor shared by all channels in the process.
+pub fn io_runtime() -> &'static tokio::runtime::Handle {
+    &io_runtime_entry().1
+}
+
+/// Returns the shared I/O runtime handle, or `ChannelError::Forked` if the current process
+/// was forked after the runtime thread was started in a parent process.
+fn try_io_runtime() -> Result<&'static tokio::runtime::Handle, ChannelError> {
+    let (init_pid, handle) = io_runtime_entry();
+    if std::process::id() != *init_pid {
+        return Err(ChannelError::Forked(
+            "stdiorpc cannot be used in a forked process after channels were opened in the parent"
+                .into(),
+        ));
+    }
+    Ok(handle)
 }
 
 #[derive(Debug, Clone)]
@@ -159,13 +179,15 @@ pub enum ChannelError {
     Closed(String),
     /// Nothing is lost: the channel stays open and what is queued is still written.
     Timeout(String),
+    /// Shared I/O thread does not exist in a child process created by `fork()`.
+    Forked(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for ChannelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Closed(msg) | Self::Timeout(msg) => write!(f, "{msg}"),
+            Self::Closed(msg) | Self::Timeout(msg) | Self::Forked(msg) => write!(f, "{msg}"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -518,6 +540,7 @@ impl StdioChannelCore {
         channel_cfg: ChannelConfig,
         waker: Option<WakeCallback>,
     ) -> Result<Self, ChannelError> {
+        let rt = try_io_runtime()?;
         let recorder = match &channel_cfg.record_path {
             Some(path) => Some(Arc::new(
                 WireRecorder::open(path).map_err(ChannelError::Io)?,
@@ -525,7 +548,6 @@ impl StdioChannelCore {
             None => None,
         };
 
-        let rt = io_runtime();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let cfg_clone = channel_cfg.clone();
         let rec_clone = recorder.clone();
@@ -824,6 +846,8 @@ impl StdioChannelCore {
     ) -> Result<Self, ChannelError> {
         use std::os::fd::{AsRawFd, FromRawFd};
 
+        let rt = try_io_runtime()?;
+
         let dup_r = unsafe { libc::dup(read_fd) };
         if dup_r < 0 {
             return Err(ChannelError::Io(io::Error::last_os_error()));
@@ -846,7 +870,6 @@ impl StdioChannelCore {
         let read_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_r.as_raw_fd());
         let write_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_w.as_raw_fd());
 
-        let rt = io_runtime();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let cfg_clone = channel_cfg.clone();
         let rec_clone = recorder.clone();
@@ -1138,9 +1161,10 @@ impl StdioChannelCore {
     }
 
     pub fn flush_blocking(&self, timeout: Duration) -> Result<(), ChannelError> {
+        let rt = try_io_runtime()?;
         let rx = self.outgoing.push_flush()?;
         let (tx_done, rx_done) = std::sync::mpsc::channel();
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let res = match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(msg))) => Err(ChannelError::Closed(msg)),
@@ -1159,8 +1183,9 @@ impl StdioChannelCore {
         timeout: Duration,
         callback: Box<dyn FnOnce(Result<(), ChannelError>) + Send>,
     ) -> Result<(), ChannelError> {
+        let rt = try_io_runtime()?;
         let rx = self.outgoing.push_flush()?;
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let res = match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(inner)) => inner.map_err(ChannelError::Closed),
                 Ok(Err(_)) => Err(ChannelError::Closed("Writer stopped".into())),
@@ -1182,7 +1207,14 @@ impl StdioChannelCore {
             callback(Ok(code));
             return;
         }
-        io_runtime().spawn(async move {
+        let Ok(rt) = try_io_runtime() else {
+            callback(Err(
+                "stdiorpc cannot be used in a forked process after channels were opened in the parent"
+                    .into(),
+            ));
+            return;
+        };
+        rt.spawn(async move {
             let fut = async {
                 loop {
                     if let Some(code) = *rx.borrow() {
@@ -1243,9 +1275,12 @@ impl StdioChannelCore {
         graceful_timeout: Duration,
         terminate_timeout: Duration,
     ) -> Option<i32> {
+        let Ok(rt) = try_io_runtime() else {
+            return self.returncode();
+        };
         let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let _ = sync_tx.send(closed.await);
         });
         sync_rx.recv().ok().flatten()
@@ -1258,8 +1293,12 @@ impl StdioChannelCore {
         terminate_timeout: Duration,
         callback: Box<dyn FnOnce(Option<i32>) + Send>,
     ) {
+        let Ok(rt) = try_io_runtime() else {
+            callback(self.returncode());
+            return;
+        };
         let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
-        io_runtime().spawn(async move { callback(closed.await) });
+        rt.spawn(async move { callback(closed.await) });
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {

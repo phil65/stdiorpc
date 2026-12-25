@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::{
     PyBrokenPipeError, PyConnectionError, PyFileExistsError, PyFileNotFoundError, PyOSError,
-    PyPermissionError, PyTimeoutError, PyValueError,
+    PyPermissionError, PyRuntimeError, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -48,6 +48,7 @@ fn channel_err_to_py(err: ChannelError) -> PyErr {
     match err {
         ChannelError::Closed(msg) => PyConnectionError::new_err(msg),
         ChannelError::Timeout(msg) => PyTimeoutError::new_err(msg),
+        ChannelError::Forked(msg) => PyRuntimeError::new_err(msg),
         ChannelError::Io(io_err) => {
             if let Some(code) = io_err.raw_os_error() {
                 let msg = io_err.to_string();

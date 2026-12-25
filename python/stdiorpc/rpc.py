@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import json
 import logging
@@ -110,6 +111,11 @@ _INTEGER = re.compile(rb"(-?\d+)(?:\.0+)?")
 _PREVIEW_LIMIT = 256  # bytes, like the previews from Rust
 
 
+def _reset_rpc_context() -> None:
+    current_request_id.set(None)
+    current_notification.set(None)
+
+
 def _is_valid_id(value: object) -> TypeIs[int | str]:
     return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
@@ -182,6 +188,9 @@ class JsonRpcChannel:
     ) -> None:
         self._native = native
         self._loop = loop
+        ctx = contextvars.copy_context()
+        ctx.run(_reset_rpc_context)
+        self._context = ctx
         self._handler = handler
         self._cancel_method = cancel_method
         self._cancel_id_key = "id" if cancel_method == "$/cancelRequest" else "requestId"
@@ -215,7 +224,7 @@ class JsonRpcChannel:
         self._drain_scheduled = False
 
         self._native.set_waker(_weak_waker(self._on_readable, loop))
-        self._on_readable()
+        self._context.copy().run(self._on_readable)
 
     @classmethod
     def spawn(
@@ -414,7 +423,7 @@ class JsonRpcChannel:
                 logger.exception("JsonRpcChannel failed to dispatch an incoming message")
         if has_more and not self._eof and not self._drain_scheduled:
             self._drain_scheduled = True
-            self._loop.call_soon(self._on_readable)
+            self._loop.call_soon(self._on_readable, context=self._context)
 
     def _dispatch_native_event(self, item: tuple[Any, ...]) -> None:
         tag = item[0]
@@ -950,7 +959,7 @@ class JsonRpcChannel:
                     fut.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve)
+                self._loop.call_soon_threadsafe(_resolve, context=self._context)
 
         timeout_ms = max(1, int(timeout * 1000)) if timeout is not None else None
         self._native.wait_async(timeout_ms, _on_done)
@@ -958,7 +967,7 @@ class JsonRpcChannel:
 
     async def wait_closed(self) -> int | None:
         await self._closed_event.wait()
-        self._drain_control()
+        self._context.copy().run(self._drain_control)
         return self.returncode
 
     async def close(
@@ -1030,7 +1039,7 @@ class JsonRpcChannel:
                     self._close_done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve)
+                self._loop.call_soon_threadsafe(_resolve, context=self._context)
 
         self._native.close_async(*self._close_timeouts_ms, _on_done)
 

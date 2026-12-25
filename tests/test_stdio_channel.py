@@ -716,3 +716,90 @@ print("done", flush=True)
         received = await asyncio.wait_for(asyncio.to_thread(read_all), timeout=10.0)
         assert received == b'{"n":1}\ndone\n'
         assert await process.wait() == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.fork() is Unix-only")
+def test_opening_channel_after_fork_raises_instead_of_hanging() -> None:
+    """Issue #26: after fork(), the shared I/O thread is gone; opening a channel must fail fast."""
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import asyncio, os, sys, time, warnings
+        from stdiorpc import StdioChannel
+
+        warnings.simplefilter("ignore")
+
+        async def use_spawn():
+            async with StdioChannel.spawn([sys.executable, "-c", "print('{}')"]) as ch:
+                return await ch.recv()
+
+        async def use_fds():
+            r, w = os.pipe()
+            try:
+                ch = StdioChannel.from_fds(r, w)
+                await ch.close()
+            finally:
+                os.close(r)
+                os.close(w)
+
+        assert asyncio.run(use_spawn()) == b"{}"
+        pid = os.fork()
+        if pid == 0:
+            ok = True
+            for fn in (use_spawn, use_fds):
+                try:
+                    asyncio.run(fn())
+                    ok = False
+                except RuntimeError:
+                    pass
+                except Exception:
+                    ok = False
+            os._exit(0 if ok else 2)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            done_pid, status = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                sys.exit(os.waitstatus_to_exitcode(status))
+            time.sleep(0.02)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        sys.exit(99)
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+
+
+async def test_stdio_callbacks_inherit_opening_context_vars() -> None:
+    """Issue #25: on_stderr and on_skipped must see ContextVars set when the channel was opened."""
+    from contextvars import ContextVar
+
+    session_var: ContextVar[str] = ContextVar("stdio_session", default="<default>")
+    seen_stderr: list[tuple[str, str]] = []
+    seen_skipped: list[tuple[str, str]] = []
+
+    script = (
+        "import sys\n"
+        "print('not-json', flush=True)\n"
+        "print('err-line', file=sys.stderr, flush=True)\n"
+        "print('{\"ok\":1}', flush=True)\n"
+    )
+    tok = session_var.set("alice")
+    try:
+        ch = StdioChannel.spawn(
+            [sys.executable, "-c", script],
+            on_stderr=lambda line: seen_stderr.append((line, session_var.get())),
+            on_skipped=lambda reason, _p: seen_skipped.append((reason, session_var.get())),
+        )
+    finally:
+        session_var.reset(tok)
+
+    async with ch:
+        assert await ch.recv() == b'{"ok":1}'
+        await ch.wait(timeout=5.0)
+    assert seen_stderr == [("err-line", "alice")]
+    assert seen_skipped == [("non_json", "alice")]

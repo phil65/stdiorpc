@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import contextvars
 import logging
 import os
 import weakref
@@ -99,18 +100,20 @@ def _weak_waker(
 ) -> Callable[[], None]:
     """Build the wake callback Rust calls from its I/O thread, without keeping the channel alive.
 
-    Rust holds the callback as long as the native channel lives. A bound method would form a
-    channel -> native channel -> callback -> channel cycle the garbage collector can't see
-    through the extension: a channel dropped without `close()` would never be collected and
-    its child process never terminated.
+    Rust holds the callback as long as the native channel lives. A bound method (or a captured
+    context that may reference the channel) would form a channel -> native channel -> callback ->
+    channel cycle the garbage collector can't see through the extension: a channel dropped without
+    `close()` would never be collected and its child process never terminated.
     """
     ref = weakref.WeakMethod(on_readable)
 
     def wake() -> None:
         callback = ref()
         if callback is not None:
+            owner = getattr(callback, "__self__", None)
+            ctx: contextvars.Context | None = getattr(owner, "_context", None)
             with contextlib.suppress(RuntimeError):  # loop closed
-                loop.call_soon_threadsafe(callback)
+                loop.call_soon_threadsafe(callback, context=ctx)
 
     return wake
 
@@ -160,6 +163,7 @@ class StdioChannel:
     ) -> None:
         self._native = native
         self._loop = loop
+        self._context = contextvars.copy_context()
         self._on_stderr = on_stderr
         self._on_skipped = on_skipped
         self._buffer: deque[bytes] = deque()
@@ -300,7 +304,7 @@ class StdioChannel:
                     logger.exception("StdioChannel on_skipped callback failed")
 
     def _pull_native_frames(self, max_items: int) -> list[bytes]:
-        self._drain_control()
+        self._context.copy().run(self._drain_control)
         items, has_more = self._native.drain_batch(max_items)
         out: list[bytes] = []
         for item in items:
@@ -454,7 +458,7 @@ class StdioChannel:
                     fut.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve)
+                self._loop.call_soon_threadsafe(_resolve, context=self._context)
 
         timeout_ms = max(1, int(timeout * 1000)) if timeout is not None else None
         self._native.wait_async(timeout_ms, _on_done)
@@ -467,7 +471,7 @@ class StdioChannel:
         (`max_incoming_frames`, `max_incoming_bytes`).
         """
         await self._closed_event.wait()
-        self._drain_control()
+        self._context.copy().run(self._drain_control)
         return self.returncode
 
     async def close(
@@ -500,7 +504,7 @@ class StdioChannel:
                     done.set_result(code)
 
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(_resolve)
+                self._loop.call_soon_threadsafe(_resolve, context=self._context)
 
         timeouts_ms = (
             max(1, int(flush_timeout * 1000)),
