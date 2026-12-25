@@ -102,8 +102,10 @@ IncomingRpcMessage = RpcRequest | RpcNotification
 RpcHandler = Callable[[IncomingRpcMessage], Awaitable[bytes | str | None] | bytes | str | None]
 
 
-_SKIPPED_ID_RE = re.compile(rb'"id"\s*:\s*(-?\d+)(?:\.0+)?(?=\s*[,}])')
-_SKIPPED_METHOD_RE = re.compile(rb'"method"\s*:')
+_JSON_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"|[{}\[\]:,"]|[^\s{}\[\]:,"]+', re.DOTALL)
+_INTEGER = re.compile(rb"(-?\d+)(?:\.0+)?")
+
+_PREVIEW_LIMIT = 256  # bytes, like the previews from Rust
 
 
 def _is_valid_id(value: object) -> TypeIs[int | str]:
@@ -111,16 +113,32 @@ def _is_valid_id(value: object) -> TypeIs[int | str]:
 
 
 def _extract_skipped_response_id(preview: bytes) -> int | None:
-    stripped = preview.lstrip()
-    if not stripped.startswith(b"{") or _SKIPPED_METHOD_RE.search(stripped):
+    """The id of a response of which only the beginning is known.
+
+    A result can contain other ids, and some peers write it before the id.
+    """
+    tokens: list[bytes] = _JSON_TOKEN.findall(preview)
+    if tokens[:1] != [b"{"]:
         return None
-    match = _SKIPPED_ID_RE.search(stripped)
-    if match is None:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
+    req_id = None
+    is_response = False
+    depth = 0
+    for i, token in enumerate(tokens):
+        if token == b'"':  # cut off inside of a string
+            break
+        if token in (b"{", b"["):
+            depth += 1
+        elif token in (b"}", b"]"):
+            depth -= 1
+        elif depth == 1 and tokens[i + 1 : i + 2] == [b":"]:
+            value, end = (*tokens[i + 2 : i + 4], b"", b"")[:2]
+            if token == b'"method"':
+                return None
+            if token in (b'"result"', b'"error"'):
+                is_response = True
+            elif token == b'"id"' and end in (b",", b"}") and (match := _INTEGER.fullmatch(value)):
+                req_id = int(match[1])
+    return req_id if is_response else None
 
 
 def _extract_invalid_response_id(raw: bytes) -> int | None:
@@ -353,16 +371,14 @@ class JsonRpcChannel:
             elif tag == EV_SKIPPED:
                 self._handle_skipped_frame(item[1], item[2])
 
-    def _report_skipped(
-        self, reason: str, preview: bytes, *, warn_if_unhandled: bool = True
-    ) -> None:
+    def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
         if self._on_skipped is not None:
             try:
                 self._on_skipped(reason, preview)
             except Exception:
                 logger.exception("JsonRpcChannel on_skipped callback failed")
-        elif warn_if_unhandled:
-            logger.warning("JsonRpcChannel skipped frame (%s): %r", reason, preview[:256])
+        elif warn:
+            logger.warning("JsonRpcChannel skipped frame (%s): %r", reason, preview)
 
     def _handle_skipped_frame(self, reason: str, preview: bytes) -> None:
         matched = False
@@ -378,7 +394,9 @@ class JsonRpcChannel:
                 else:
                     detail = f"Response skipped ({reason}); max_frame_bytes={self._max_frame_bytes}"
                 self._resolve_response(req_id, None, RpcError.internal_error(detail))
-        self._report_skipped(reason, preview, warn_if_unhandled=not matched)
+        # Other output on stdout, such as the banner of a server, is skipped by design.
+        warn = not matched and reason in ("oversized", "invalid_utf8")
+        self._report_skipped(reason, preview, warn=warn)
 
     def _on_readable(self) -> None:
         self._drain_scheduled = False
@@ -416,15 +434,17 @@ class JsonRpcChannel:
         if tag == RPC_RESPONSE_OK:
             req_id = item[1]
             result_bytes: bytes = item[3]
-            self._resolve_response(req_id, result_bytes, None, raw_payload=result_bytes)
+            if not self._is_own_id(req_id, "result", result_bytes):
+                return
+            self._resolve_response(req_id, result_bytes, None)
             return
 
         if tag == RPC_RESPONSE_ERR:
             req_id = item[1]
             error_bytes: bytes = item[3]
-            self._resolve_response(
-                req_id, None, RpcError.from_raw_json(error_bytes), raw_payload=error_bytes
-            )
+            if not self._is_own_id(req_id, "error", error_bytes):
+                return
+            self._resolve_response(req_id, None, RpcError.from_raw_json(error_bytes))
             return
 
         if tag == RPC_REQUEST:
@@ -480,22 +500,21 @@ class JsonRpcChannel:
         if tag == RPC_INVALID:
             raw: bytes = item[3]
             req_id = _extract_invalid_response_id(raw)
-            matched = req_id is not None and req_id in self._pending_requests
-            if matched and req_id is not None:
+            if req_id is not None:
                 self._resolve_response(req_id, None, RpcError.internal_error("Invalid response"))
-            self._report_skipped("invalid_rpc", raw, warn_if_unhandled=not matched)
+            self._report_skipped("invalid_rpc", raw)
+
+    def _is_own_id(self, req_id: Any, kind: str, raw: bytes) -> bool:
+        """Report a response to no request of ours: a peer that can't read one sends id `null`."""
+        if isinstance(req_id, int) and not isinstance(req_id, bool):
+            return True
+        preview = f'{{"id":{json.dumps(req_id)},"{kind}":'.encode() + raw[:_PREVIEW_LIMIT] + b"}"
+        self._report_skipped("unknown_id", preview[:_PREVIEW_LIMIT], warn=True)
+        return False
 
     def _resolve_response(
-        self,
-        req_id: Any,
-        result: bytes | None,
-        err: RpcError | None,
-        *,
-        raw_payload: bytes = b"",
+        self, req_id: int, result: bytes | None, err: RpcError | None
     ) -> None:
-        if not isinstance(req_id, int) or isinstance(req_id, bool):
-            self._report_skipped("unknown_id", raw_payload)
-            return
         fut = self._pending_requests.pop(req_id, None)
         on_answered = self._on_answered.pop(req_id, None)
         if fut is None or fut.done():
