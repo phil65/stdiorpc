@@ -318,6 +318,49 @@ def test_adopted_zombies_do_not_delay_close() -> None:
     assert float(proc.stdout) < 2.0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a subreaper")
+def test_exited_processes_that_nobody_reaps_are_not_waited_for(tmp_path) -> None:
+    """In many containers, PID 1 is a program that doesn't reap orphans."""
+    code = textwrap.dedent(
+        """
+        import asyncio, os, sys
+        from stdiorpc import StdioChannel
+        from stdiorpc._core import terminate_process_groups
+
+        FINISH = "trap 'sleep 0.3; echo > finished; exit' TERM; while :; do sleep 0.05; done"
+
+        async def main():
+            for command in ("sleep 60 & cat", f"({FINISH}) >&2 & sleep 60 & cat"):
+                channel = StdioChannel.spawn(["sh", "-c", command], cwd=sys.argv[1])
+                await asyncio.sleep(0.3)
+                await channel.close(terminate_timeout=60)
+            print(os.listdir(sys.argv[1]))
+            channel = StdioChannel.spawn(["sh", "-c", "sleep 60 & sleep 60"])
+            await asyncio.sleep(0.3)
+            terminate_process_groups(60_000)
+            print("done", flush=True)
+            os._exit(0)
+
+        asyncio.run(main())
+        """
+    )
+    reaper = textwrap.dedent(
+        """
+        import ctypes, subprocess, sys
+        PR_SET_CHILD_SUBREAPER = 36
+        assert ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+        sys.exit(subprocess.Popen(sys.argv[1:]).wait())
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", reaper, sys.executable, "-c", code, tmp_path],
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=20,
+    )
+    assert proc.stdout.splitlines() == ["['finished']", "done"]
+
+
 @pytest.mark.parametrize("kill_on_exit", [True, False])
 def test_close_in_a_later_exit_hook_ends_the_agent(kill_on_exit: bool) -> None:
     """An exit hook registered before stdiorpc was imported runs after stdiorpc's own."""

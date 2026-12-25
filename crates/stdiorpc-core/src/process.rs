@@ -236,10 +236,14 @@ async fn sweep_unix_group(pgid: libc::pid_t, grace: Duration, terminated: bool) 
         signal_group(pgid, libc::SIGTERM);
     }
     let deadline = Instant::now() + grace;
+    let mut members = GroupMembers::new(pgid);
     while Instant::now() < deadline {
         tokio::time::sleep(GROUP_POLL).await;
         if !group_is_alive(pgid) {
             return;
+        }
+        if members.all_exited() {
+            break;
         }
     }
     kill_unix_group(pgid).await;
@@ -250,14 +254,85 @@ async fn kill_unix_group(pgid: libc::pid_t) {
     signal_group(pgid, libc::SIGKILL);
     // Give the kernel a moment so callers that check right after `close()` see them gone.
     let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline && group_is_alive(pgid) {
+    let mut members = GroupMembers::new(pgid);
+    while Instant::now() < deadline && group_is_alive(pgid) && !members.all_exited() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
+/// Finds out whether a group has only members that have exited and wait to be reaped.
+///
+/// For orphans that is the job of PID 1, which in a container is often a program that doesn't
+/// do it. Only for Linux: elsewhere the answer is always no.
+#[cfg(unix)]
+struct GroupMembers {
+    pgid: libc::pid_t,
+    /// A running member: as long as it is one, there is no need to look at all processes.
+    #[cfg(target_os = "linux")]
+    running: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl GroupMembers {
+    fn new(pgid: libc::pid_t) -> Self {
+        Self {
+            pgid,
+            #[cfg(target_os = "linux")]
+            running: None,
+        }
+    }
+
+    /// Also false if there are none: then `/proc` doesn't show them.
+    #[cfg(target_os = "linux")]
+    fn all_exited(&mut self) -> bool {
+        let pgid = self.pgid;
+        if self
+            .running
+            .is_some_and(|pid| exited_member(pid, pgid) == Some(false))
+        {
+            return false;
+        }
+        let mut found = false;
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let pid = entry.file_name().to_str().and_then(|s| s.parse().ok());
+            let Some(pid) = pid else { continue };
+            match exited_member(pid, pgid) {
+                Some(true) => found = true,
+                Some(false) => {
+                    self.running = Some(pid);
+                    return false;
+                }
+                None => {}
+            }
+        }
+        found
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn all_exited(&mut self) -> bool {
+        false
+    }
+}
+
+/// Whether the process has exited, `None` if it isn't a member of the group.
+#[cfg(target_os = "linux")]
+fn exited_member(pid: libc::pid_t, pgid: libc::pid_t) -> Option<bool> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // pid (name) state ppid pgrp ...: the name can contain anything, also `)`.
+    let end = memchr::memrchr(b')', &stat)?;
+    let fields = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    let fields: Vec<&str> = fields.split_ascii_whitespace().collect();
+    if fields.get(2)?.parse() != Ok(pgid) {
+        return None;
+    }
+    // A process whose first thread has ended is shown as a zombie while others are running.
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    Some(matches!(fields[0], "Z" | "X") && threads <= 1)
+}
+
 /// Whether the group still has members. Only for a group whose leader has been reaped.
 ///
-/// Zombies count as members. Orphans are normally reaped by init, but if this process adopts
+/// Zombies count as members, see [`GroupMembers`]. Orphans are normally reaped by init, but if this process adopts
 /// them (PID 1 of a container, or a subreaper) nobody else does, so reap them here.
 #[cfg(unix)]
 fn group_is_alive(pgid: libc::pid_t) -> bool {
@@ -288,18 +363,19 @@ pub fn terminate_all_groups(grace: Duration) -> usize {
             .filter(|entry| entry.owner == me)
             .map(|entry| entry.pgid)
             .collect();
-        let mut live: Vec<libc::pid_t> = pgids
+        let mut live: Vec<GroupMembers> = pgids
             .into_iter()
             .filter(|&pgid| signal_group(pgid, libc::SIGTERM))
+            .map(GroupMembers::new)
             .collect();
         let signalled = live.len();
         let deadline = Instant::now() + grace;
         while !live.is_empty() && Instant::now() < deadline {
             std::thread::sleep(GROUP_POLL);
-            live.retain(|&pgid| signal_group(pgid, 0));
+            live.retain_mut(|group| signal_group(group.pgid, 0) && !group.all_exited());
         }
-        for pgid in live {
-            signal_group(pgid, libc::SIGKILL);
+        for group in live {
+            signal_group(group.pgid, libc::SIGKILL);
         }
         signalled
     }
