@@ -979,6 +979,25 @@ class JsonRpcChannel:
         self._drain_control()
         return self.returncode
 
+    async def serve(self) -> int | None:
+        """Handle messages until the peer closes its output and all running handlers are done.
+
+        `close()`, also at the end of `async with`, cancels the handlers instead, so a peer that
+        closes its output after its last request would get no answer to it. Handlers that may
+        never end need a time limit of their own.
+        """
+        returncode = await self.wait_closed()
+        current = asyncio.current_task()
+        while handlers := self._background_tasks - {current}:
+            try:
+                await self.flush()
+            except FlushTimeoutError:
+                pass  # the peer is slow
+            except ChannelClosedError:
+                break  # nobody reads the answers, so there is nothing to wait for
+            await asyncio.wait(handlers, return_when=asyncio.FIRST_COMPLETED)
+        return returncode
+
     async def close(
         self,
         *,

@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from typing import Any
 
 import pytest
@@ -34,6 +34,16 @@ class Peer:
         self.write_fd = write_fd
         self._rest = b""
 
+    def stop_reading(self) -> None:
+        if self.read_fd >= 0:
+            os.close(self.read_fd)
+            self.read_fd = -1
+
+    def stop_writing(self) -> None:
+        if self.write_fd >= 0:
+            os.close(self.write_fd)
+            self.write_fd = -1
+
     def write(self, *messages: dict[str, Any] | str) -> None:
         for message in messages:
             text = message if isinstance(message, str) else json.dumps(message)
@@ -55,16 +65,17 @@ async def _open(**kwargs: Any) -> AsyncGenerator[tuple[JsonRpcChannel, Peer]]:
     channel = JsonRpcChannel.from_fds(a_r, a_w, **kwargs)
     os.close(a_r)
     os.close(a_w)
+    peer = Peer(b_r, b_w)
     try:
         async with channel:
-            yield channel, Peer(b_r, b_w)
+            yield channel, peer
     finally:
-        os.close(b_r)
-        os.close(b_w)
+        peer.stop_reading()
+        peer.stop_writing()
 
 
-async def _bounded[T](task: asyncio.Task[T]) -> T:
-    return await asyncio.wait_for(task, timeout=TIMEOUT)
+async def _bounded[T](awaitable: Awaitable[T]) -> T:
+    return await asyncio.wait_for(awaitable, timeout=TIMEOUT)
 
 
 async def test_no_handler_starts_while_close_waits() -> None:
@@ -254,6 +265,41 @@ async def test_only_json_is_sent(text: bytes | str) -> None:
             "id": 1,
             "result": {"a": [1500, "\ud83d"]},
         }
+
+
+async def test_serve_finishes_the_open_requests() -> None:
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def handle(msg: RpcRequest | RpcNotification) -> str:
+        if msg.method == "last":
+            started.set()
+        await finish.wait()
+        return f'"{msg.method}"'
+
+    async with _open(handler=handle) as (channel, peer):
+        serving = asyncio.create_task(channel.serve())
+        peer.write({"id": 1, "method": "first"}, {"id": 2, "method": "last"})
+        peer.stop_writing()
+        await _bounded(started.wait())
+        await _bounded(channel.wait_closed())
+        assert not serving.done()
+        finish.set()
+        await _bounded(serving)
+        await channel.close()
+        assert [(await peer.read())["result"] for _ in range(2)] == ["first", "last"]
+
+
+async def test_serve_ends_when_nobody_reads_the_answers() -> None:
+    async def handle(msg: RpcRequest | RpcNotification) -> None:
+        if msg.method == "endless":
+            await asyncio.Event().wait()
+
+    async with _open(handler=handle) as (channel, peer):
+        peer.stop_reading()
+        peer.write({"id": 1, "method": "endless"}, {"id": 2, "method": "m"})
+        peer.stop_writing()
+        await _bounded(channel.serve())
 
 
 async def test_request_that_cannot_be_encoded_leaves_nothing_behind() -> None:
