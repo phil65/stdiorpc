@@ -56,6 +56,17 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     assert json.loads(lines[0])["dir"] in ("in", "out")
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows")
+@pytest.mark.parametrize("channel", [StdioChannel, JsonRpcChannel])
+async def test_only_spawn_works_on_windows(
+    channel: type[StdioChannel] | type[JsonRpcChannel],
+) -> None:
+    with pytest.raises(NotImplementedError, match=r"\.stdio\(\) isn't supported on Windows"):
+        channel.stdio()
+    with pytest.raises(NotImplementedError, match=r"\.from_fds\(\) isn't supported on Windows"):
+        channel.from_fds(0, 1)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
 async def test_from_fds_leaves_the_pipes_of_the_caller_blocking() -> None:
     peer_read, write_fd = os.pipe()

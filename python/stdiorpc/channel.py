@@ -119,6 +119,11 @@ def _weak_waker(
     return wake
 
 
+def _require_unix(name: str) -> None:
+    if os.name == "nt":
+        raise NotImplementedError(f"{name}() isn't supported on Windows, only spawn()")
+
+
 def _resolve_user(user: str | int | None) -> tuple[int | None, int | None]:
     if user is None:
         return None, None
@@ -242,6 +247,7 @@ class StdioChannel:
         record_path: str | Path | None = None,
     ) -> StdioChannel:
         """Attach to this process's own stdin/stdout (server mode)."""
+        _require_unix(f"{cls.__name__}.stdio")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_own_stdio(
             framing=int(framing),
@@ -269,6 +275,7 @@ class StdioChannel:
         record_path: str | Path | None = None,
     ) -> StdioChannel:
         """Attach to existing Unix file descriptors (duplicates them; ideal for pipe tests)."""
+        _require_unix(f"{cls.__name__}.from_fds")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_raw_fds(
             read_fd,

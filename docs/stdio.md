@@ -7,10 +7,11 @@
 | | |
 |---|---|
 | `StdioChannel.spawn(command, **options)` | start a process; `command` is a list, or a string for a program without arguments |
-| `StdioChannel.stdio(**options)` | use this process's own stdin and stdout, to be the server |
+| `StdioChannel.stdio(**options)` | use this process's own stdin and stdout, to be the server (Unix) |
 | `StdioChannel.from_fds(read_fd, write_fd, **options)` | use existing Unix file descriptors (they are duplicated). Ends of named pipes, and outside of Linux of all pipes, become non-blocking for everyone who uses them |
 
-All three need a running event loop. Leaving the `async with` block closes the channel.
+On Windows, only `spawn()` works; the other two raise `NotImplementedError`. All three need a
+running event loop. Leaving the `async with` block closes the channel.
 [Options and behaviour](options.md) lists the options.
 
 ## Sending

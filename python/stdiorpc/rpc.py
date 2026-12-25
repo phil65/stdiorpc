@@ -41,6 +41,7 @@ from stdiorpc.channel import (
     Framing,
     _native_closed,
     _normalize_command,
+    _require_unix,
     _resolve_user,
     _split_env,
     _to_bytes,
@@ -310,6 +311,7 @@ class JsonRpcChannel:
         max_incoming_bytes: int = 64 * 1024 * 1024,
         record_path: str | Path | None = None,
     ) -> JsonRpcChannel:
+        _require_unix(f"{cls.__name__}.stdio")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_own_stdio(
             framing=int(framing),
@@ -351,6 +353,7 @@ class JsonRpcChannel:
         max_incoming_bytes: int = 64 * 1024 * 1024,
         record_path: str | Path | None = None,
     ) -> JsonRpcChannel:
+        _require_unix(f"{cls.__name__}.from_fds")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_raw_fds(
             read_fd,
