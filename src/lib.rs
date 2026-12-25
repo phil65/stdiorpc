@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,10 +7,10 @@ use std::time::Duration;
 
 use pyo3::exceptions::{
     PyBrokenPipeError, PyConnectionError, PyFileExistsError, PyFileNotFoundError, PyOSError,
-    PyPermissionError, PyTimeoutError, PyValueError,
+    PyPermissionError, PyRuntimeError, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 use stdiorpc_core::{
     ChannelConfig, ChannelError, ChannelEvent, ControlEvent, DEFAULT_MAX_FRAME_BYTES, Framing,
     RpcFrame, RpcId, SpawnConfig, StdioChannelCore, WakeCallback,
@@ -22,6 +23,8 @@ const FRAMING_CONTENT_LENGTH: u8 = 1;
 const EV_STDERR: u8 = 1;
 const EV_SKIPPED: u8 = 2;
 const EV_EOF: u8 = 3;
+const EV_PROCESS_EXITED: u8 = 4;
+const EV_WRITE_FAILED: u8 = 5;
 
 const RPC_NOTIFICATION: u8 = 10;
 const RPC_REQUEST: u8 = 11;
@@ -46,6 +49,8 @@ fn channel_err_to_py(err: ChannelError) -> PyErr {
     match err {
         ChannelError::Closed(msg) => PyConnectionError::new_err(msg),
         ChannelError::Timeout(msg) => PyTimeoutError::new_err(msg),
+        ChannelError::Forked(msg) => PyRuntimeError::new_err(msg),
+        ChannelError::InvalidJson(msg) => PyValueError::new_err(msg),
         ChannelError::Io(io_err) => {
             if let Some(code) = io_err.raw_os_error() {
                 let msg = io_err.to_string();
@@ -125,19 +130,52 @@ fn extract_rpc_id(obj: &Bound<'_, PyAny>) -> PyResult<RpcId> {
         return Err(PyValueError::new_err("JSON-RPC id cannot be a bool"));
     }
     if let Ok(i) = obj.cast::<PyInt>() {
-        return Ok(RpcId::Int(i.extract::<i64>()?));
+        if let Ok(n) = i.extract::<i64>() {
+            return Ok(RpcId::Int(n));
+        }
+        return Ok(RpcId::BigInt(i.str()?.to_str()?.to_owned()));
+    }
+    if let Ok(f) = obj.cast::<PyFloat>() {
+        let val = f.value();
+        if !val.is_finite() {
+            return Err(PyValueError::new_err(
+                "JSON-RPC id cannot be NaN or infinity",
+            ));
+        }
+        let mut s = format!("{val:?}");
+        if s == "-0.0" {
+            s = "0.0".into();
+        }
+        return Ok(RpcId::Number(s));
     }
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(RpcId::Str(s.to_str()?.to_owned()));
     }
     Err(PyValueError::new_err(
-        "JSON-RPC id must be int, str, or None",
+        "JSON-RPC id must be int, float, str, or None",
     ))
 }
 
 fn rpc_id_to_py(py: Python<'_>, id: &RpcId) -> Py<PyAny> {
     match id {
         RpcId::Int(n) => n.into_pyobject(py).unwrap().into_any().unbind(),
+        RpcId::BigInt(s) => {
+            if let Ok(c) = std::ffi::CString::new(s.as_str()) {
+                // SAFETY: `c` is a valid NUL-terminated decimal integer literal.
+                let ptr =
+                    unsafe { pyo3::ffi::PyLong_FromString(c.as_ptr(), std::ptr::null_mut(), 10) };
+                if !ptr.is_null() {
+                    // SAFETY: `PyLong_FromString` returned a new owned reference.
+                    return unsafe { Bound::from_owned_ptr(py, ptr) }.unbind();
+                }
+                unsafe { pyo3::ffi::PyErr_Clear() };
+            }
+            py.None()
+        }
+        RpcId::Number(s) => s.parse::<f64>().ok().filter(|f| f.is_finite()).map_or_else(
+            || py.None(),
+            |f| f.into_pyobject(py).unwrap().into_any().unbind(),
+        ),
         RpcId::Str(s) => PyString::new(py, s).into_any().unbind(),
         RpcId::Null | RpcId::Invalid => py.None(),
     }
@@ -172,6 +210,32 @@ fn control_to_py(py: Python<'_>, ev: ControlEvent) -> PyResult<Py<PyAny>> {
 fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
     match ev {
         ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+        ChannelEvent::WriteFailed { request_ids, error } => {
+            let ids = PyList::new(py, request_ids.iter().map(|id| rpc_id_to_py(py, id)))?;
+            let tup = PyTuple::new(
+                py,
+                [
+                    EV_WRITE_FAILED.into_pyobject(py)?.into_any().unbind(),
+                    ids.into_any().unbind(),
+                    PyString::new(py, &error).into_any().unbind(),
+                ],
+            )?;
+            Ok(tup.into_any().unbind())
+        }
+        ChannelEvent::ProcessExited { returncode } => {
+            let code_obj = match returncode {
+                Some(c) => c.into_pyobject(py)?.into_any().unbind(),
+                None => py.None(),
+            };
+            let tup = PyTuple::new(
+                py,
+                [
+                    EV_PROCESS_EXITED.into_pyobject(py)?.into_any().unbind(),
+                    code_obj,
+                ],
+            )?;
+            Ok(tup.into_any().unbind())
+        }
         ChannelEvent::Eof { returncode } => {
             let code_obj = match returncode {
                 Some(c) => c.into_pyobject(py)?.into_any().unbind(),
@@ -319,11 +383,11 @@ impl NativeChannel {
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         py: Python<'_>,
-        program: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-        env: Option<HashMap<String, String>>,
-        env_remove: Option<Vec<String>>,
+        program: OsString,
+        args: Vec<OsString>,
+        cwd: Option<PathBuf>,
+        env: Option<HashMap<OsString, OsString>>,
+        env_remove: Option<Vec<OsString>>,
         clear_env: bool,
         uid: Option<u32>,
         gid: Option<u32>,
@@ -335,7 +399,7 @@ impl NativeChannel {
         emit_stderr_events: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         kill_on_exit: bool,
         reject_windows_batch: bool,
         on_wake: Option<Bound<'_, PyAny>>,
@@ -343,7 +407,7 @@ impl NativeChannel {
         let spawn_cfg = SpawnConfig {
             program,
             args,
-            cwd: cwd.map(PathBuf::from),
+            cwd,
             env: env.unwrap_or_default(),
             env_remove: env_remove.unwrap_or_default(),
             clear_env,
@@ -361,7 +425,7 @@ impl NativeChannel {
             emit_stderr_events,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
@@ -392,7 +456,7 @@ impl NativeChannel {
         rpc_mode: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         on_wake: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let channel_cfg = ChannelConfig {
@@ -404,7 +468,7 @@ impl NativeChannel {
             emit_stderr_events: false,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
@@ -439,7 +503,7 @@ impl NativeChannel {
         rpc_mode: bool,
         max_incoming_frames: usize,
         max_incoming_bytes: usize,
-        record_path: Option<String>,
+        record_path: Option<PathBuf>,
         on_wake: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let channel_cfg = ChannelConfig {
@@ -451,7 +515,7 @@ impl NativeChannel {
             emit_stderr_events: false,
             max_incoming_frames,
             max_incoming_bytes,
-            record_path: record_path.map(PathBuf::from),
+            record_path,
         };
         let waker = wrap_waker(on_wake);
         let inner = py
@@ -513,13 +577,18 @@ impl NativeChannel {
             .map_err(channel_err_to_py)
     }
 
-    fn drain_control<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let items = self.inner.drain_control();
+    #[pyo3(signature = (max_items=None))]
+    fn drain_control<'py>(
+        &self,
+        py: Python<'py>,
+        max_items: Option<usize>,
+    ) -> PyResult<(Bound<'py, PyList>, bool)> {
+        let (items, has_more) = self.inner.drain_control(max_items.unwrap_or(usize::MAX));
         let mut py_items = Vec::with_capacity(items.len());
         for ev in items {
             py_items.push(control_to_py(py, ev)?);
         }
-        PyList::new(py, py_items)
+        Ok((PyList::new(py, py_items)?, has_more))
     }
 
     #[pyo3(signature = (max_items=64))]
@@ -703,6 +772,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EV_STDERR", EV_STDERR)?;
     m.add("EV_SKIPPED", EV_SKIPPED)?;
     m.add("EV_EOF", EV_EOF)?;
+    m.add("EV_PROCESS_EXITED", EV_PROCESS_EXITED)?;
+    m.add("EV_WRITE_FAILED", EV_WRITE_FAILED)?;
     m.add("RPC_NOTIFICATION", RPC_NOTIFICATION)?;
     m.add("RPC_REQUEST", RPC_REQUEST)?;
     m.add("RPC_INVALID_ID_REQUEST", RPC_INVALID_ID_REQUEST)?;

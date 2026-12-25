@@ -7,7 +7,8 @@
 
 ## Sending
 
-`params` and `result` are JSON text (`bytes` or `str`), not Python objects.
+`params`, `result` and `data` are JSON text (`bytes` or `str`), not Python objects. Text that is not
+JSON raises `ValueError`, because the peer could not read the message and would never answer.
 
 | | |
 |---|---|
@@ -41,7 +42,7 @@ async def handle(msg):
 
 async def main():
     async with JsonRpcChannel.stdio(handler=handle) as rpc:
-        await rpc.wait_closed()
+        await rpc.serve()
 
 
 asyncio.run(main())
@@ -54,8 +55,12 @@ async with JsonRpcChannel.spawn([sys.executable, "server.py"]) as rpc:
     print(await rpc.request("add", "[2, 3]"))  # b'5'
 ```
 
+- `serve()` returns when the peer has closed its output and the handlers that still ran are done.
+  With `wait_closed()` instead, leaving the block cancels them. A handler that may never end needs
+  a time limit, such as `asyncio.timeout()`.
 - The handler may be a plain or an async function. Async handlers run concurrently.
 - An `RpcError` raised in it is sent as that error, any other exception as `-32603`.
+- A result that is not JSON text, such as `ok` instead of `"ok"`, is logged and sent as `-32603`.
 - Exceptions in a notification handler go to `on_handler_error`, or are logged.
 - `current_request_id.get()` is the id of the request being handled.
 - `request()` returns only after the handlers of notifications that came before the response are done.

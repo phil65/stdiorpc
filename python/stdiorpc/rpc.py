@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import inspect
 import json
 import logging
+import math
 import os
+import re
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -17,8 +20,10 @@ from typing import Any, Literal, Self, TypeIs
 
 from stdiorpc._core import (
     EV_EOF,
+    EV_PROCESS_EXITED,
     EV_SKIPPED,
     EV_STDERR,
+    EV_WRITE_FAILED,
     RPC_BATCH,
     RPC_INVALID,
     RPC_INVALID_ID_REQUEST,
@@ -31,10 +36,12 @@ from stdiorpc._core import (
 )
 from stdiorpc._notifications import NotificationOrder, current_notification
 from stdiorpc.channel import (
+    CONTROL_BATCH,
     ChannelStats,
     Framing,
     _native_closed,
     _normalize_command,
+    _require_unix,
     _resolve_user,
     _split_env,
     _to_bytes,
@@ -76,6 +83,20 @@ class RpcNotification:
     params: bytes | None
 
 
+def _to_json_bytes(data: object) -> bytes:
+    """The bytes of a JSON text. Raises `TypeError` or `ValueError` for anything else."""
+    if not isinstance(data, bytes | bytearray | memoryview | str):
+        # `bytes(42)` would put 42 NUL bytes on the wire
+        raise TypeError(f"Expected JSON as bytes or str, got {type(data).__name__}")
+    raw = _to_bytes(data)
+
+    def reject(constant: str) -> None:
+        raise ValueError(f"{constant} is not valid JSON")
+
+    json.loads(raw.decode(), parse_constant=reject)
+    return raw
+
+
 @dataclass(slots=True)
 class _InflightRequest:
     task: asyncio.Task[None]
@@ -86,8 +107,63 @@ IncomingRpcMessage = RpcRequest | RpcNotification
 RpcHandler = Callable[[IncomingRpcMessage], Awaitable[bytes | str | None] | bytes | str | None]
 
 
+_JSON_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"|[{}\[\]:,"]|[^\s{}\[\]:,"]+', re.DOTALL)
+_INTEGER = re.compile(rb"(-?\d+)(?:\.0+)?")
+
+_PREVIEW_LIMIT = 256  # bytes, like the previews from Rust
+
+
+def _reset_rpc_context() -> None:
+    current_request_id.set(None)
+    current_notification.set(None)
+
+
 def _is_valid_id(value: object) -> TypeIs[int | str]:
     return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _extract_skipped_response_id(preview: bytes) -> int | None:
+    """The id of a response of which only the beginning is known.
+
+    A result can contain other ids, and some peers write it before the id.
+    """
+    tokens: list[bytes] = _JSON_TOKEN.findall(preview)
+    if tokens[:1] != [b"{"]:
+        return None
+    req_id = None
+    is_response = False
+    depth = 0
+    for i, token in enumerate(tokens):
+        if token == b'"':  # cut off inside of a string
+            break
+        if token in (b"{", b"["):
+            depth += 1
+        elif token in (b"}", b"]"):
+            depth -= 1
+        elif depth == 1 and tokens[i + 1 : i + 2] == [b":"]:
+            value, end = (*tokens[i + 2 : i + 4], b"", b"")[:2]
+            if token == b'"method"':
+                return None
+            if token in (b'"result"', b'"error"'):
+                is_response = True
+            elif token == b'"id"' and end in (b",", b"}") and (match := _INTEGER.fullmatch(value)):
+                req_id = int(match[1])
+    return req_id if is_response else None
+
+
+def _extract_invalid_response_id(raw: bytes) -> int | None:
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict) or "method" in parsed:
+        return None
+    req_id = parsed.get("id")
+    if isinstance(req_id, int) and not isinstance(req_id, bool):
+        return req_id
+    if isinstance(req_id, float) and math.isfinite(req_id) and req_id.is_integer():
+        return int(req_id)
+    return None
 
 
 class JsonRpcChannel:
@@ -107,17 +183,24 @@ class JsonRpcChannel:
         cancel_method: str | None = "$/cancel_request",
         strict_request_ids: bool = False,
         reject_batches: bool = False,
+        max_frame_bytes: int = 16 * 1024 * 1024,
         on_stderr: Callable[[str], Any] | None = None,
         on_skipped: Callable[[str, bytes], Any] | None = None,
         on_handler_error: Callable[[BaseException], Any] | None = None,
     ) -> None:
         self._native = native
         self._loop = loop
+        # Handlers and callbacks see the context variables of the code that opened the channel,
+        # as those of asyncio's transports do. Each gets a copy: what it sets is not for the next
+        # one. If the opener is a handler of another channel, its request is not theirs.
+        self._context = contextvars.copy_context()
+        self._context.run(_reset_rpc_context)
         self._handler = handler
         self._cancel_method = cancel_method
         self._cancel_id_key = "id" if cancel_method == "$/cancelRequest" else "requestId"
         self.strict_request_ids = strict_request_ids
         self.reject_batches = reject_batches
+        self._max_frame_bytes = max_frame_bytes
         self._on_stderr = on_stderr
         self._on_skipped = on_skipped
         self._on_handler_error = on_handler_error
@@ -135,6 +218,7 @@ class JsonRpcChannel:
         self._incoming_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
         self._eof = False
+        self._process_exited = False
         self._closed = False
         self._close_done: asyncio.Future[int | None] = loop.create_future()
         self._close_timeouts_ms = (0, 0, 0)
@@ -204,6 +288,7 @@ class JsonRpcChannel:
             cancel_method=cancel_method,
             strict_request_ids=strict_request_ids,
             reject_batches=reject_batches,
+            max_frame_bytes=max_frame_bytes,
             on_stderr=on_stderr,
             on_skipped=on_skipped,
             on_handler_error=on_handler_error,
@@ -226,6 +311,7 @@ class JsonRpcChannel:
         max_incoming_bytes: int = 64 * 1024 * 1024,
         record_path: str | Path | None = None,
     ) -> JsonRpcChannel:
+        _require_unix(f"{cls.__name__}.stdio")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_own_stdio(
             framing=int(framing),
@@ -243,6 +329,7 @@ class JsonRpcChannel:
             cancel_method=cancel_method,
             strict_request_ids=strict_request_ids,
             reject_batches=reject_batches,
+            max_frame_bytes=max_frame_bytes,
             on_skipped=on_skipped,
             on_handler_error=on_handler_error,
         )
@@ -266,6 +353,7 @@ class JsonRpcChannel:
         max_incoming_bytes: int = 64 * 1024 * 1024,
         record_path: str | Path | None = None,
     ) -> JsonRpcChannel:
+        _require_unix(f"{cls.__name__}.from_fds")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_raw_fds(
             read_fd,
@@ -285,36 +373,64 @@ class JsonRpcChannel:
             cancel_method=cancel_method,
             strict_request_ids=strict_request_ids,
             reject_batches=reject_batches,
+            max_frame_bytes=max_frame_bytes,
             on_skipped=on_skipped,
             on_handler_error=on_handler_error,
         )
 
-    def _drain_control(self) -> None:
-        for item in self._native.drain_control():
+    def _drain_control(self, max_items: int | None = None) -> bool:
+        """Call the callbacks for all events in the queue. Returns whether `max_items` left any."""
+        items, has_more = self._native.drain_control(max_items)
+        for item in items:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
-                    self._on_stderr(item[1])
+                    self._context.copy().run(self._on_stderr, item[1])
                 except Exception:
                     logger.exception("JsonRpcChannel on_stderr callback failed")
-            elif tag == EV_SKIPPED and self._on_skipped is not None:
-                try:
-                    self._on_skipped(item[1], item[2])
-                except Exception:
-                    logger.exception("JsonRpcChannel on_skipped callback failed")
+            elif tag == EV_SKIPPED:
+                self._handle_skipped_frame(item[1], item[2])
+        return has_more
+
+    def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
+        if self._on_skipped is not None:
+            try:
+                self._context.copy().run(self._on_skipped, reason, preview)
+            except Exception:
+                logger.exception("JsonRpcChannel on_skipped callback failed")
+        elif warn:
+            logger.warning("JsonRpcChannel skipped frame (%s): %r", reason, preview)
+
+    def _handle_skipped_frame(self, reason: str, preview: bytes) -> None:
+        matched = False
+        if reason in ("oversized", "invalid_utf8"):
+            req_id = _extract_skipped_response_id(preview)
+            if req_id is not None and req_id in self._pending_requests:
+                matched = True
+                if reason == "oversized":
+                    detail = (
+                        f"Response skipped (oversized, exceeds "
+                        f"max_frame_bytes={self._max_frame_bytes})"
+                    )
+                else:
+                    detail = f"Response skipped ({reason}); max_frame_bytes={self._max_frame_bytes}"
+                self._resolve_response(req_id, None, RpcError.internal_error(detail))
+        # Other output on stdout, such as the banner of a server, is skipped by design.
+        warn = not matched and reason in ("oversized", "invalid_utf8")
+        self._report_skipped(reason, preview, warn=warn)
 
     def _on_readable(self) -> None:
         self._drain_scheduled = False
-        self._drain_control()
+        more_control = self._drain_control(CONTROL_BATCH)
         items, has_more = self._native.drain_batch(128)
         for item in items:
             # One failing message must not lose the rest of the batch (or stall the queue:
             # Rust only wakes us again once we drained it).
             try:
-                self._dispatch_native_event(item)
+                self._context.copy().run(self._dispatch_native_event, item)
             except Exception:
                 logger.exception("JsonRpcChannel failed to dispatch an incoming message")
-        if has_more and not self._eof and not self._drain_scheduled:
+        if (more_control or (has_more and not self._eof)) and not self._drain_scheduled:
             self._drain_scheduled = True
             self._loop.call_soon(self._on_readable)
 
@@ -339,12 +455,16 @@ class JsonRpcChannel:
         if tag == RPC_RESPONSE_OK:
             req_id = item[1]
             result_bytes: bytes = item[3]
+            if not self._is_own_id(req_id, "result", result_bytes):
+                return
             self._resolve_response(req_id, result_bytes, None)
             return
 
         if tag == RPC_RESPONSE_ERR:
             req_id = item[1]
             error_bytes: bytes = item[3]
+            if not self._is_own_id(req_id, "error", error_bytes):
+                return
             self._resolve_response(req_id, None, RpcError.from_raw_json(error_bytes))
             return
 
@@ -367,8 +487,12 @@ class JsonRpcChannel:
             return
 
         if tag == RPC_INVALID_ID_REQUEST:
-            if self.strict_request_ids:
-                self._safe_send_error(None, -32600, "Invalid Request: id must be int or str")
+            msg_text = (
+                "Invalid Request: id must be int or str"
+                if self.strict_request_ids
+                else "Invalid Request: invalid id"
+            )
+            self._safe_send_error(None, -32600, msg_text)
             return
 
         if tag == RPC_INVALID_METHOD:
@@ -385,6 +509,18 @@ class JsonRpcChannel:
                 self._safe_send_error(None, -32600, "Invalid Request: JSON-RPC batches unsupported")
             return
 
+        if tag == EV_WRITE_FAILED:
+            self._fail_write_requests(item[1], item[2])
+            return
+
+        if tag == EV_PROCESS_EXITED:
+            self._drain_control()
+            self._process_exited = True
+            if item[1] is not None:
+                self._eof_returncode = item[1]
+            self._fail_pending_requests()
+            return
+
         if tag == EV_EOF:
             self._drain_control()
             self._eof = True
@@ -394,17 +530,24 @@ class JsonRpcChannel:
             self._closed_event.set()
             return
 
-        if tag == RPC_INVALID and self._on_skipped is not None:
-            try:
-                self._on_skipped("invalid_rpc", item[3])
-            except Exception:
-                logger.exception("JsonRpcChannel on_skipped callback failed")
+        if tag == RPC_INVALID:
+            raw: bytes = item[3]
+            req_id = _extract_invalid_response_id(raw)
+            if req_id is not None:
+                self._resolve_response(req_id, None, RpcError.internal_error("Invalid response"))
+            self._report_skipped("invalid_rpc", raw)
+
+    def _is_own_id(self, req_id: Any, kind: str, raw: bytes) -> bool:
+        """Report a response to no request of ours: a peer that can't read one sends id `null`."""
+        if isinstance(req_id, int) and not isinstance(req_id, bool):
+            return True
+        preview = f'{{"id":{json.dumps(req_id)},"{kind}":'.encode() + raw[:_PREVIEW_LIMIT] + b"}"
+        self._report_skipped("unknown_id", preview[:_PREVIEW_LIMIT], warn=True)
+        return False
 
     def _resolve_response(
-        self, req_id: Any, result: bytes | None, err: RpcError | None
+        self, req_id: int, result: bytes | None, err: RpcError | None
     ) -> None:
-        if not isinstance(req_id, int) or isinstance(req_id, bool):
-            return
         fut = self._pending_requests.pop(req_id, None)
         on_answered = self._on_answered.pop(req_id, None)
         if fut is None or fut.done():
@@ -420,6 +563,16 @@ class JsonRpcChannel:
             fut.set_exception(err)
         else:
             fut.set_result(result if result is not None else b"null")
+
+    def _fail_write_requests(self, request_ids: list[Any], error: str) -> None:
+        exc = ChannelClosedError(error)
+        for req_id in request_ids:
+            if not isinstance(req_id, int) or isinstance(req_id, bool):
+                continue
+            fut = self._pending_requests.pop(req_id, None)
+            self._on_answered.pop(req_id, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(exc)
 
     def _fail_pending_requests(self) -> None:
         if not self._pending_requests:
@@ -450,7 +603,8 @@ class JsonRpcChannel:
         if not isinstance(parsed, dict):
             return
         target_id = parsed.get(self._cancel_id_key)
-        if not _is_valid_id(target_id):
+        # Without `strict_request_ids`, 1.5 is an id, too.
+        if not _is_valid_id(target_id) and not isinstance(target_id, float):
             return
         # Unknown or already-completed request IDs are ignored per JSON-RPC / ACP spec.
         entry = self._inflight_handlers.get(target_id)
@@ -600,39 +754,20 @@ class JsonRpcChannel:
         message: str,
         data: object = None,
     ) -> None:
-        safe_message = (
-            message.encode("utf-8", errors="backslashreplace").decode("utf-8")
-            if isinstance(message, str)
-            else str(message)
-        )
-        safe_data: bytes | None = None
-        if data is not None:
-            if not isinstance(data, bytes | bytearray | memoryview | str):
-                logger.error(
-                    "JsonRpcChannel error data must be bytes, str or None, got %s",
-                    type(data).__name__,
-                )
-                with contextlib.suppress(Exception):
-                    self.respond_error(
-                        request_id,
-                        -32603,
-                        f"Internal error: invalid error data ({type(data).__name__})",
-                    )
-                return
+        """Send an error, in any case: without an answer, the peer waits forever."""
+        with contextlib.suppress(ChannelClosedError):
             try:
-                safe_data = _to_bytes(data)
+                data_bytes = _to_json_bytes(data) if data is not None else None
+            except (TypeError, ValueError, RecursionError):
+                logger.exception("JsonRpcChannel sends an error without its data")
+                data_bytes = None
+            try:
+                message = message.encode(errors="backslashreplace").decode()
+                self.respond_error(request_id, code, message, data_bytes)
+            except ChannelClosedError:
+                raise
             except Exception:
-                logger.exception("JsonRpcChannel failed to encode error data")
-                with contextlib.suppress(Exception):
-                    self.respond_error(request_id, -32603, "Internal error")
-                return
-        try:
-            self.respond_error(request_id, code, safe_message, safe_data)
-        except ChannelClosedError:
-            pass
-        except Exception:
-            logger.exception("JsonRpcChannel failed to send error response")
-            with contextlib.suppress(Exception):
+                logger.exception("JsonRpcChannel can't send error %r, %r", code, message)
                 self.respond_error(request_id, -32603, "Internal error")
 
     @property
@@ -646,7 +781,7 @@ class JsonRpcChannel:
 
     @property
     def closed(self) -> bool:
-        return self._closed or self._eof or self._native.closed
+        return self._closed or self._eof or self._process_exited or self._native.closed
 
     @property
     def is_writable(self) -> bool:
@@ -681,6 +816,11 @@ class JsonRpcChannel:
         synchronously if the awaiting task is cancelled.
         """
         if self.closed:
+            code = self.returncode
+            if not self._closed and code:
+                raise ProcessExitError(
+                    "Peer exited", returncode=code, stderr_tail=self.stderr_tail
+                )
             raise ChannelClosedError("Connection is closed")
         params_bytes = _to_bytes(params) if params is not None else None
         req_id = self._next_id
@@ -838,6 +978,25 @@ class JsonRpcChannel:
         await self._closed_event.wait()
         self._drain_control()
         return self.returncode
+
+    async def serve(self) -> int | None:
+        """Handle messages until the peer closes its output and all running handlers are done.
+
+        `close()`, also at the end of `async with`, cancels the handlers instead, so a peer that
+        closes its output after its last request would get no answer to it. Handlers that may
+        never end need a time limit of their own.
+        """
+        returncode = await self.wait_closed()
+        current = asyncio.current_task()
+        while handlers := self._background_tasks - {current}:
+            try:
+                await self.flush()
+            except FlushTimeoutError:
+                pass  # the peer is slow
+            except ChannelClosedError:
+                break  # nobody reads the answers, so there is nothing to wait for
+            await asyncio.wait(handlers, return_when=asyncio.FIRST_COMPLETED)
+        return returncode
 
     async def close(
         self,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import gc
 import json
 import os
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -52,6 +54,60 @@ async def test_ndjson_echo_batch_and_wire_recorder(tmp_path: Path) -> None:
     lines = tap.read_text().splitlines()
     assert len(lines) == 500
     assert json.loads(lines[0])["dir"] in ("in", "out")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows")
+@pytest.mark.parametrize("channel", [StdioChannel, JsonRpcChannel])
+async def test_only_spawn_works_on_windows(
+    channel: type[StdioChannel] | type[JsonRpcChannel],
+) -> None:
+    with pytest.raises(NotImplementedError, match=r"\.stdio\(\) isn't supported on Windows"):
+        channel.stdio()
+    with pytest.raises(NotImplementedError, match=r"\.from_fds\(\) isn't supported on Windows"):
+        channel.from_fds(0, 1)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc")
+async def test_from_fds_leaves_the_pipes_of_the_caller_blocking() -> None:
+    peer_read, write_fd = os.pipe()
+    read_fd, peer_write = os.pipe()
+    fds = [read_fd, write_fd]
+    async with StdioChannel.from_fds(read_fd, write_fd) as ch:
+        assert [os.get_blocking(fd) for fd in fds] == [True, True]
+        await ch.send('{"n":1}', flush=True)
+        assert os.read(peer_read, 100) == b'{"n":1}\n'
+        os.write(peer_write, b'{"n":2}\n')
+        assert await ch.recv() == b'{"n":2}'
+        for fd in (peer_write, write_fd):
+            os.close(fd)
+        assert await ch.recv() is None
+    assert os.get_blocking(read_fd)
+    assert os.read(peer_read, 100) == b""
+    for fd in (peer_read, read_fd):
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS and Windows have only Unicode names")
+async def test_names_that_are_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python has them with lone surrogates; the process gets the original bytes."""
+    name = os.fsdecode(b"caf\xe9")
+    cwd = tmp_path / name
+    cwd.mkdir()
+    monkeypatch.setenv(name, name)
+    code = (
+        "import json, os, sys\n"
+        "name = sys.argv[1]\n"
+        "print(json.dumps([name, os.path.basename(os.getcwd()), os.environ.get(name)]))"
+    )
+    command = [sys.executable, "-c", code, name]
+    record = cwd / "wire.jsonl"
+    async with StdioChannel.spawn(
+        command, cwd=cwd, env={**os.environ, "X": "1"}, record_path=record
+    ) as ch:
+        assert json.loads(await ch.recv() or b"") == [name, name, name]
+    assert record.exists()
+    async with StdioChannel.spawn(command, cwd=cwd, env={name: None}) as ch:
+        assert json.loads(await ch.recv() or b"") == [name, name, None]
 
 
 async def test_leaving_async_for_keeps_the_frames_not_yet_seen() -> None:
@@ -362,6 +418,15 @@ async def test_wait_catches_delayed_exit_code_after_stdout_eof() -> None:
     assert ch.returncode == 42
 
 
+@pytest.mark.parametrize("output", ["", '{"n":1}'])
+async def test_wait_closed_returns_at_eof_without_a_reader(output: str) -> None:
+    script = f"import sys; print({output!r}); sys.exit(3)"
+    async with StdioChannel.spawn([sys.executable, "-c", script]) as ch:
+        assert await asyncio.wait_for(ch.wait_closed(), timeout=10.0) == 3
+        # The frame is still there to be read.
+        assert await ch.recv() == (output.encode() or None)
+
+
 async def test_signal_killed_child_reports_negative_signal() -> None:
     ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(10)"])
     code = await ch.close(graceful_timeout=0.05, terminate_timeout=1.0)
@@ -449,3 +514,346 @@ async def test_wait_returns_when_child_exits_while_grandchild_holds_stdout() -> 
         assert ch.returncode == 3
     finally:
         await ch.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw fd / socket API")
+async def test_nonblocking_socket_read_and_write_handle_eagain() -> None:
+    """Issues #8 and #19: non-blocking sockets must not treat EAGAIN as EOF or fatal write error."""
+    import socket
+
+    a, b = socket.socketpair()
+    try:
+        a.setblocking(False)
+        ch = StdioChannel.from_fds(a.fileno(), a.fileno())
+        a.close()
+
+        # Non-blocking read while peer hasn't written yet must wait, not return None (EOF).
+        recv_task = asyncio.create_task(ch.recv())
+        await asyncio.sleep(0.05)
+        assert not recv_task.done()
+
+        b.sendall(b'{"hi":1}\n')
+        assert await asyncio.wait_for(recv_task, timeout=2.0) == b'{"hi":1}'
+
+        # Non-blocking write overflowing the socket buffer must wait for writability, not fail.
+        payload = json.dumps(["x" * 20_000]).encode()
+        count = 100
+        for _ in range(count):
+            ch.send_nowait(payload)
+
+        expected_bytes = count * (len(payload) + 1)
+
+        def drain_peer() -> int:
+            b.settimeout(5.0)
+            total = 0
+            while total < expected_bytes:
+                chunk = b.recv(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+            return total
+
+        read_task = asyncio.create_task(asyncio.to_thread(drain_peer))
+        await asyncio.wait_for(ch.flush(timeout=5.0), timeout=5.0)
+        assert await read_task == expected_bytes
+        assert ch.is_writable
+
+        await ch.close()
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw fd / socket API")
+@pytest.mark.parametrize("how", ["close", "end_input"])
+async def test_socket_peer_sees_eof_on_close_and_end_input(how: str) -> None:
+    """Issue #8: closing or half-closing a socket channel must deliver EOF to the peer."""
+    import socket
+
+    a, b = socket.socketpair()
+    try:
+        ch = StdioChannel.from_fds(a.fileno(), a.fileno())
+        a.close()
+        ch.send_nowait(b'{"bye":1}')
+        await ch.flush()
+        if how == "close":
+            await ch.close()
+        else:
+            ch.end_input()
+
+        def read_all() -> bytes:
+            b.settimeout(2.0)
+            chunks: list[bytes] = []
+            while chunk := b.recv(4096):
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        assert await asyncio.to_thread(read_all) == b'{"bye":1}\n'
+        await ch.close()
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix stdio / pipe backpressure")
+async def test_stdio_reader_respects_incoming_buffer_limits() -> None:
+    """Issue #8: stdio() blocking reader must apply max_incoming_frames / max_incoming_bytes."""
+    import subprocess
+
+    server_code = (
+        "import asyncio, sys\n"
+        "from stdiorpc import StdioChannel\n"
+        "async def main():\n"
+        "    ch = StdioChannel.stdio(max_incoming_frames=16, max_incoming_bytes=65536)\n"
+        "    assert await ch.recv() is not None\n"
+        "    await asyncio.sleep(0.4)\n"
+        "    print(ch.stats.bytes_in, file=sys.stderr, flush=True)\n"
+        "    await ch.close()\n"
+        "asyncio.run(main())\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stdin = proc.stdin
+    stderr = proc.stderr
+    assert stdin is not None
+    assert stderr is not None
+    line = b'{"x":"' + b"a" * 990 + b'"}\n'
+
+    def feed() -> None:
+        try:
+            for _ in range(500):
+                stdin.write(line * 100)  # ~50 MB total if unbounded
+                stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                stdin.close()
+
+    await asyncio.to_thread(feed)
+    stderr_out = (await asyncio.to_thread(stderr.read)).decode().strip()
+    await asyncio.to_thread(proc.wait)
+    assert proc.returncode == 0
+    bytes_in = int(stderr_out)
+    assert bytes_in < 2 * 1024 * 1024
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+async def test_from_fds_close_aborts_stalled_writer() -> None:
+    """Issue #24: close() after flush_timeout must abort the writer and close the write fd."""
+    r, w = os.pipe()
+    r2, w2 = os.pipe()
+    try:
+        ch = StdioChannel.from_fds(r2, w)
+        os.close(w)
+        os.close(r2)
+        os.close(w2)
+        w = r2 = w2 = -1
+
+        payload = json.dumps(["x" * 4000]).encode()
+        for _ in range(1000):
+            ch.send_nowait(payload)
+        await ch.close(flush_timeout=0.1)
+
+        def read_all() -> int:
+            total = 0
+            while data := os.read(r, 65536):
+                total += len(data)
+            return total
+
+        got = await asyncio.wait_for(asyncio.to_thread(read_all), timeout=3.0)
+        # Only what was already pushed into the kernel pipe buffer before abort arrives.
+        assert got < 500_000
+    finally:
+        for fd in (r, w, r2, w2):
+            if fd >= 0:
+                os.close(fd)
+
+
+async def test_wire_recorder_flushes_live_frames_before_close(tmp_path: Path) -> None:
+    """Issue #24: recorded frames must be flushed to disk while the channel is still open."""
+    tap = tmp_path / "live.jsonl"
+    echo = "import sys\nfor line in sys.stdin:\n sys.stdout.write(line); sys.stdout.flush()"
+    async with StdioChannel.spawn([sys.executable, "-u", "-c", echo], record_path=tap) as ch:
+        ch.send_nowait(b'{"a":1}')
+        assert await ch.recv() == b'{"a":1}'
+        # Before close() or explicit flush(), both out and in frames must already be on disk.
+        records = [json.loads(line) for line in tap.read_text().splitlines()]
+        assert [r["dir"] for r in records] == ["out", "in"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+@pytest.mark.parametrize(
+    ("data", "expected_reason", "expected_preview"),
+    [
+        (b'Content-Length: 50\r\n\r\n{"a":1', "non_json", b'{"a":1'),
+        (b"Content-Length: 50\r\n", "invalid_header", b"Content-Length: 50"),
+    ],
+)
+async def test_content_length_truncated_eof_is_reported(
+    data: bytes, expected_reason: str, expected_preview: bytes
+) -> None:
+    """Issue #24: cut-off Content-Length frames at EOF must be reported via on_skipped."""
+    r, w = os.pipe()
+    r2, w2 = os.pipe()
+    skipped: list[tuple[str, bytes]] = []
+    try:
+        ch = StdioChannel.from_fds(
+            r, w2, framing=Framing.CONTENT_LENGTH, on_skipped=lambda *a: skipped.append(a)
+        )
+        os.close(r)
+        os.close(r2)
+        os.close(w2)
+        r = r2 = w2 = -1
+        os.write(w, data)
+        os.close(w)
+        w = -1
+        assert await ch.recv() is None
+        await ch.close()
+        assert skipped == [(expected_reason, expected_preview)]
+    finally:
+        for fd in (r, w, r2, w2):
+            if fd >= 0:
+                os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix descriptors")
+async def test_close_tells_a_waiting_flush_that_writing_stopped() -> None:
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    channel = StdioChannel.from_fds(a_r, a_w)
+    for fd in (a_r, a_w):
+        os.close(fd)
+    try:
+        for _ in range(4):  # the second flush is still in the queue
+            channel.send_nowait(b"[" + b"1" * 500_000 + b"]")
+        flushes = [asyncio.create_task(channel.flush(timeout=20.0)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        await channel.close(flush_timeout=0.05)
+        results = await asyncio.wait_for(
+            asyncio.gather(*flushes, return_exceptions=True), timeout=5.0
+        )
+        assert [type(result) for result in results] == [ChannelClosedError] * 2
+    finally:
+        os.close(b_r)
+        os.close(b_w)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix descriptors")
+async def test_stdout_can_be_used_after_a_stdio_channel_on_a_socket() -> None:
+    """Node.js gives its child processes sockets as stdin and stdout."""
+    script = """
+import asyncio
+from stdiorpc import StdioChannel
+
+async def main():
+    async with StdioChannel.stdio() as channel:
+        await channel.send(b'{"n":1}', flush=True)
+
+asyncio.run(main())
+print("done", flush=True)
+"""
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", script, stdin=theirs.fileno(), stdout=theirs.fileno()
+            )
+
+        def read_all() -> bytes:
+            return b"".join(iter(lambda: ours.recv(65536), b""))
+
+        received = await asyncio.wait_for(asyncio.to_thread(read_all), timeout=10.0)
+        assert received == b'{"n":1}\ndone\n'
+        assert await process.wait() == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.fork() is Unix-only")
+def test_opening_channel_after_fork_raises_instead_of_hanging() -> None:
+    """Issue #26: after fork(), the shared I/O thread is gone; opening a channel must fail fast."""
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import asyncio, os, sys, time, warnings
+        from stdiorpc import StdioChannel
+
+        warnings.simplefilter("ignore")
+
+        async def use_spawn():
+            async with StdioChannel.spawn([sys.executable, "-c", "print('{}')"]) as ch:
+                return await ch.recv()
+
+        async def use_fds():
+            r, w = os.pipe()
+            try:
+                ch = StdioChannel.from_fds(r, w)
+                await ch.close()
+            finally:
+                os.close(r)
+                os.close(w)
+
+        assert asyncio.run(use_spawn()) == b"{}"
+        pid = os.fork()
+        if pid == 0:
+            ok = True
+            for fn in (use_spawn, use_fds):
+                try:
+                    asyncio.run(fn())
+                    ok = False
+                except RuntimeError:
+                    pass
+                except Exception:
+                    ok = False
+            os._exit(0 if ok else 2)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            done_pid, status = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                sys.exit(os.waitstatus_to_exitcode(status))
+            time.sleep(0.02)
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        sys.exit(99)
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+
+
+async def test_stdio_callbacks_inherit_opening_context_vars() -> None:
+    """Issue #25: on_stderr and on_skipped must see ContextVars set when the channel was opened."""
+    from contextvars import ContextVar
+
+    session_var: ContextVar[str] = ContextVar("stdio_session", default="<default>")
+    seen_stderr: list[tuple[str, str]] = []
+    seen_skipped: list[tuple[str, str]] = []
+
+    script = (
+        "import sys\n"
+        "print('not-json', flush=True)\n"
+        "print('err-line', file=sys.stderr, flush=True)\n"
+        "print('{\"ok\":1}', flush=True)\n"
+    )
+    tok = session_var.set("alice")
+    try:
+        ch = StdioChannel.spawn(
+            [sys.executable, "-c", script],
+            on_stderr=lambda line: seen_stderr.append((line, session_var.get())),
+            on_skipped=lambda reason, _p: seen_skipped.append((reason, session_var.get())),
+        )
+    finally:
+        session_var.reset(tok)
+
+    async with ch:
+        assert await ch.recv() == b'{"ok":1}'
+        await ch.wait(timeout=5.0)
+    assert seen_stderr == [("err-line", "alice")]
+    assert seen_skipped == [("non_json", "alice")]

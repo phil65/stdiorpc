@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import contextvars
 import logging
 import os
 import weakref
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 
 # How long children get after SIGTERM at interpreter exit before they are SIGKILLed.
 EXIT_GRACE = 2.0
+
+# How many stderr lines and skipped messages are reported before other tasks get their turn.
+CONTROL_BATCH = 128
 
 
 def _terminate_children_at_exit() -> None:
@@ -115,6 +119,11 @@ def _weak_waker(
     return wake
 
 
+def _require_unix(name: str) -> None:
+    if os.name == "nt":
+        raise NotImplementedError(f"{name}() isn't supported on Windows, only spawn()")
+
+
 def _resolve_user(user: str | int | None) -> tuple[int | None, int | None]:
     if user is None:
         return None, None
@@ -160,17 +169,21 @@ class StdioChannel:
     ) -> None:
         self._native = native
         self._loop = loop
+        # Callbacks see the context variables of the code that opened the channel, as those of
+        # asyncio's transports do. Each gets a copy: what it sets is not for the next one.
+        self._context = contextvars.copy_context()
         self._on_stderr = on_stderr
         self._on_skipped = on_skipped
         self._buffer: deque[bytes] = deque()
         self._eof = False
         self._closed = False
         self._eof_returncode: int | None = None
+        self._drain_scheduled = False
         self._data_ready = asyncio.Event()
         self._closed_event = asyncio.Event()
         self._close_done: asyncio.Future[int | None] = loop.create_future()
         self._native.set_waker(_weak_waker(self._on_readable, loop))
-        self._drain_control()
+        self._on_readable()
 
     @classmethod
     def spawn(
@@ -234,6 +247,7 @@ class StdioChannel:
         record_path: str | Path | None = None,
     ) -> StdioChannel:
         """Attach to this process's own stdin/stdout (server mode)."""
+        _require_unix(f"{cls.__name__}.stdio")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_own_stdio(
             framing=int(framing),
@@ -261,6 +275,7 @@ class StdioChannel:
         record_path: str | Path | None = None,
     ) -> StdioChannel:
         """Attach to existing Unix file descriptors (duplicates them; ideal for pipe tests)."""
+        _require_unix(f"{cls.__name__}.from_fds")
         loop = asyncio.get_running_loop()
         native = NativeChannel.from_raw_fds(
             read_fd,
@@ -278,31 +293,46 @@ class StdioChannel:
     def _on_readable(self) -> None:
         # Always drain control events (`stderr`, `skipped`) promptly without pulling data
         # frames out of Rust's bounded `IncomingQueue` (preserving OS pipe backpressure).
-        self._drain_control()
+        self._drain_scheduled = False
+        self._drain_some_control()
         self._data_ready.set()
+        # Also without a reader that takes the EOF out of the queue. `closed` is already set
+        # while `close()` is running, which sets the event itself when it is done.
+        if self._native.closed and not self._closed:
+            self._closed_event.set()
 
-    def _drain_control(self) -> None:
-        for item in self._native.drain_control():
+    def _drain_some_control(self) -> None:
+        """Call the callbacks for some events; the others follow when other tasks had a turn."""
+        if self._drain_control(CONTROL_BATCH) and not self._drain_scheduled:
+            self._drain_scheduled = True
+            self._loop.call_soon(self._on_readable)
+
+    def _drain_control(self, max_items: int | None = None) -> bool:
+        """Call the callbacks for all events in the queue. Returns whether `max_items` left any."""
+        items, has_more = self._native.drain_control(max_items)
+        for item in items:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
-                    self._on_stderr(item[1])
+                    self._context.copy().run(self._on_stderr, item[1])
                 except Exception:
                     logger.exception("StdioChannel on_stderr callback failed")
             elif tag == EV_SKIPPED and self._on_skipped is not None:
                 try:
-                    self._on_skipped(item[1], item[2])
+                    self._context.copy().run(self._on_skipped, item[1], item[2])
                 except Exception:
                     logger.exception("StdioChannel on_skipped callback failed")
+        return has_more
 
     def _pull_native_frames(self, max_items: int) -> list[bytes]:
-        self._drain_control()
+        self._drain_some_control()
         items, has_more = self._native.drain_batch(max_items)
         out: list[bytes] = []
         for item in items:
             if isinstance(item, bytes):
                 out.append(item)
             elif item[0] == EV_EOF:
+                self._drain_control()
                 self._eof = True
                 self._eof_returncode = item[1]
                 self._closed_event.set()
@@ -457,7 +487,11 @@ class StdioChannel:
         return await fut
 
     async def wait_closed(self) -> int | None:
-        """Wait until the peer sends EOF or `close()` completes."""
+        """Wait until the peer sends EOF or `close()` completes.
+
+        This needs no reader, unless the peer writes more than the channel buffers
+        (`max_incoming_frames`, `max_incoming_bytes`).
+        """
         await self._closed_event.wait()
         self._drain_control()
         return self.returncode
