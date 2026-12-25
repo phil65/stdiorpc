@@ -94,18 +94,23 @@ pub enum ControlEvent {
         reason: SkipReason,
         preview: Vec<u8>,
     },
-    WriteFailed {
-        request_ids: Vec<RpcId>,
-        error: String,
-    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ChannelEvent {
     Frame(Vec<u8>),
     Rpc(RpcFrame),
-    ProcessExited { returncode: Option<i32> },
-    Eof { returncode: Option<i32> },
+    /// Writing failed: these requests were not sent, or not completely.
+    WriteFailed {
+        request_ids: Vec<RpcId>,
+        error: String,
+    },
+    ProcessExited {
+        returncode: Option<i32>,
+    },
+    Eof {
+        returncode: Option<i32>,
+    },
 }
 
 impl ChannelEvent {
@@ -124,7 +129,7 @@ impl ChannelEvent {
                 RpcFrame::Invalid(b) => b.len(),
                 RpcFrame::InvalidMethodRequest { .. } | RpcFrame::Batch => 16,
             },
-            Self::ProcessExited { .. } | Self::Eof { .. } => 8,
+            Self::WriteFailed { .. } | Self::ProcessExited { .. } | Self::Eof { .. } => 8,
         }
     }
 }
@@ -346,17 +351,19 @@ impl IncomingQueue {
         }
     }
 
+    fn has_space(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.events.len() < self.max_frames && st.buffered_bytes < self.max_bytes
+    }
+
     async fn wait_for_space(&self) {
         loop {
             if self.is_discarding() {
                 return;
             }
             let notified = self.space_notify.notified();
-            {
-                let st = self.state.lock().unwrap();
-                if st.events.len() < self.max_frames && st.buffered_bytes < self.max_bytes {
-                    return;
-                }
+            if self.has_space() {
+                return;
             }
             notified.await;
         }
@@ -484,6 +491,9 @@ struct CloseRequest {
     done: oneshot::Sender<Option<i32>>,
 }
 
+/// How long stdout must be quiet after the exit of the child to count as left to others.
+const EXIT_QUIET: Duration = Duration::from_millis(200);
+
 const NO_RETURNCODE: i32 = i32::MIN;
 
 pub struct StdioChannelCore {
@@ -548,9 +558,7 @@ impl StdioChannelCore {
             let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
-            let writer_handle = tokio::spawn(run_writer(
-                stdin,
-                outgoing.clone(),
+            let writer_handle = tokio::spawn(run_writer(stdin, cfg!(windows), outgoing.clone(),
                 incoming.clone(),
                 stats.clone(),
                 rec_clone.clone(),
@@ -579,6 +587,7 @@ impl StdioChannelCore {
             let incoming_lc = incoming.clone();
             let outgoing_lc = outgoing.clone();
             let returncode_lc = returncode.clone();
+            let stats_lc = stats.clone();
             let closed_lc = closed.clone();
             let rec_lc = rec_clone.clone();
             tokio::spawn(async move {
@@ -588,6 +597,7 @@ impl StdioChannelCore {
                 let mut child_exited = false;
                 let mut exit_code: Option<i32> = None;
                 let mut exit_notice_sent = false;
+                let mut bytes_seen = 0;
                 let exit_grace = tokio::time::sleep(Duration::ZERO);
                 tokio::pin!(exit_grace);
 
@@ -614,14 +624,22 @@ impl StdioChannelCore {
                             // its process group is stopped too (this also ends a stdout that a
                             // leftover grandchild kept open).
                             managed.start_sweep(DEFAULT_GROUP_GRACE);
-                            // Give the stdout reader a brief window to drain any final bytes
-                            // written before exit; if stdout is still held open (e.g. a daemon
-                            // or `kill_on_exit=False`), notify RPC channels that the peer exited.
-                            exit_grace.as_mut().reset(
-                                tokio::time::Instant::now() + Duration::from_millis(200),
-                            );
+                            // Give the stdout reader time to drain what was written before the
+                            // exit; if stdout is still held open then (e.g. a daemon or
+                            // `kill_on_exit=False`), notify RPC channels that the peer exited.
+                            exit_grace.as_mut().reset(tokio::time::Instant::now() + EXIT_QUIET);
                         }
                         () = &mut exit_grace, if child_exited && !exit_notice_sent => {
+                            // Answers can still be in the pipe while Python is slow to take
+                            // messages, so the reader must have waited in vain.
+                            let bytes_in = stats_lc.bytes_in.load(Ordering::Relaxed);
+                            if bytes_in != bytes_seen || !incoming_lc.has_space() {
+                                bytes_seen = bytes_in;
+                                exit_grace
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + EXIT_QUIET);
+                                continue;
+                            }
                             exit_notice_sent = true;
                             incoming_lc.push_data([ChannelEvent::ProcessExited {
                                 returncode: exit_code,
@@ -858,6 +876,7 @@ impl StdioChannelCore {
                 match tokio::net::unix::pipe::Sender::from_owned_fd(owned_w) {
                     Ok(sender) => tokio::spawn(run_writer(
                         sender,
+                        false,
                         outgoing.clone(),
                         incoming.clone(),
                         stats.clone(),
@@ -883,6 +902,7 @@ impl StdioChannelCore {
                             inner: async_fd,
                             is_socket: write_is_socket,
                         },
+                        false,
                         outgoing.clone(),
                         incoming.clone(),
                         stats.clone(),
@@ -893,6 +913,7 @@ impl StdioChannelCore {
                         let file = SocketAwareFileWriter::new(std_file, write_is_socket);
                         tokio::spawn(run_writer(
                             file,
+                            true,
                             outgoing.clone(),
                             incoming.clone(),
                             stats.clone(),
@@ -905,6 +926,7 @@ impl StdioChannelCore {
                     SocketAwareFileWriter::new(std::fs::File::from(owned_w), write_is_socket);
                 tokio::spawn(run_writer(
                     file,
+                    true,
                     outgoing.clone(),
                     incoming.clone(),
                     stats.clone(),
@@ -1297,15 +1319,41 @@ async fn stop_writer(
     }
 }
 
+/// Writes a batch. An error comes with how many of its bytes were written for sure: none if the
+/// writer is `buffered`, which means that another thread writes and reports errors later.
+async fn write_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buffered: bool,
+    batch: &[u8],
+) -> Result<(), (usize, io::Error)> {
+    let mut written = 0;
+    let err = loop {
+        if written == batch.len() {
+            match writer.flush().await {
+                Ok(()) => return Ok(()),
+                Err(err) => break err,
+            }
+        }
+        match writer.write(&batch[written..]).await {
+            Ok(0) => break io::ErrorKind::WriteZero.into(),
+            Ok(n) => written += n,
+            Err(err) => break err,
+        }
+    };
+    Err((if buffered { 0 } else { written }, err))
+}
+
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
+    buffered: bool,
     outgoing: Arc<OutgoingQueue>,
     incoming: Arc<IncomingQueue>,
     stats: Arc<AtomicStats>,
     recorder: Option<Arc<WireRecorder>>,
 ) {
     let mut batch_buf = Vec::with_capacity(64 * 1024);
-    let mut batch_req_ids: Vec<RpcId> = Vec::new();
+    // The requests in this batch, and where they end.
+    let mut batch_req_ids: Vec<(RpcId, usize)> = Vec::new();
     let mut flushes: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
 
     loop {
@@ -1320,7 +1368,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                     OutgoingItem::Data { bytes, request_id } => {
                         batch_buf.extend_from_slice(&bytes);
                         if let Some(id) = request_id {
-                            batch_req_ids.push(id);
+                            batch_req_ids.push((id, batch_buf.len()));
                         }
                         if batch_buf.len() >= WRITE_BATCH_TARGET {
                             break;
@@ -1338,15 +1386,18 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         };
 
         if !batch_buf.is_empty() {
-            if let Err(err) = writer.write_all(&batch_buf).await {
+            if let Err((written, err)) = write_batch(&mut writer, buffered, &batch_buf).await {
                 let msg = format!("Write failed: {err}");
                 for tx in flushes.drain(..) {
                     let _ = tx.send(Err(msg.clone()));
                 }
-                let mut failed_ids = std::mem::take(&mut batch_req_ids);
+                // The peer may still answer those it got completely.
+                batch_req_ids.retain(|&(_, end)| end > written);
+                let mut failed_ids: Vec<RpcId> =
+                    batch_req_ids.drain(..).map(|(id, _)| id).collect();
                 failed_ids.extend(outgoing.fail_all(msg.clone()));
                 if !failed_ids.is_empty() {
-                    incoming.push_control([ControlEvent::WriteFailed {
+                    incoming.push_data([ChannelEvent::WriteFailed {
                         request_ids: failed_ids,
                         error: msg,
                     }]);
@@ -1370,7 +1421,7 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 }
                 let failed_ids = outgoing.fail_all(msg.clone());
                 if !failed_ids.is_empty() {
-                    incoming.push_control([ControlEvent::WriteFailed {
+                    incoming.push_data([ChannelEvent::WriteFailed {
                         request_ids: failed_ids,
                         error: msg,
                     }]);

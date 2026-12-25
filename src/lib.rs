@@ -201,7 +201,13 @@ fn control_to_py(py: Python<'_>, ev: ControlEvent) -> PyResult<Py<PyAny>> {
             )?;
             Ok(tup.into_any().unbind())
         }
-        ControlEvent::WriteFailed { request_ids, error } => {
+    }
+}
+
+fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
+    match ev {
+        ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+        ChannelEvent::WriteFailed { request_ids, error } => {
             let ids = PyList::new(py, request_ids.iter().map(|id| rpc_id_to_py(py, id)))?;
             let tup = PyTuple::new(
                 py,
@@ -213,12 +219,6 @@ fn control_to_py(py: Python<'_>, ev: ControlEvent) -> PyResult<Py<PyAny>> {
             )?;
             Ok(tup.into_any().unbind())
         }
-    }
-}
-
-fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
-    match ev {
-        ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
         ChannelEvent::ProcessExited { returncode } => {
             let code_obj = match returncode {
                 Some(c) => c.into_pyobject(py)?.into_any().unbind(),

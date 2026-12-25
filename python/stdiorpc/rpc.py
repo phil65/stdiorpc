@@ -373,8 +373,6 @@ class JsonRpcChannel:
                     logger.exception("JsonRpcChannel on_stderr callback failed")
             elif tag == EV_SKIPPED:
                 self._handle_skipped_frame(item[1], item[2])
-            elif tag == EV_WRITE_FAILED:
-                self._fail_write_requests(item[1], item[2])
 
     def _report_skipped(self, reason: str, preview: bytes, *, warn: bool = False) -> None:
         if self._on_skipped is not None:
@@ -491,6 +489,10 @@ class JsonRpcChannel:
         if tag == RPC_BATCH:
             if self.reject_batches:
                 self._safe_send_error(None, -32600, "Invalid Request: JSON-RPC batches unsupported")
+            return
+
+        if tag == EV_WRITE_FAILED:
+            self._fail_write_requests(item[1], item[2])
             return
 
         if tag == EV_PROCESS_EXITED:
@@ -796,14 +798,11 @@ class JsonRpcChannel:
         synchronously if the awaiting task is cancelled.
         """
         if self.closed:
-            if self._process_exited:
-                code = self.returncode
-                if code is not None and code != 0:
-                    raise ProcessExitError(
-                        "Peer exited",
-                        returncode=code,
-                        stderr_tail=self.stderr_tail,
-                    )
+            code = self.returncode
+            if not self._closed and code:
+                raise ProcessExitError(
+                    "Peer exited", returncode=code, stderr_tail=self.stderr_tail
+                )
             raise ChannelClosedError("Connection is closed")
         params_bytes = _to_bytes(params) if params is not None else None
         req_id = self._next_id
