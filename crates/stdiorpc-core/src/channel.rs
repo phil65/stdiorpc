@@ -605,12 +605,9 @@ impl StdioChannelCore {
                                 ),
                             };
                             outgoing_lc.mark_closing();
-                            if let Some(mut wh) = writer_handle.take()
-                                && tokio::time::timeout(flush_timeout, &mut wh).await.is_err()
-                            {
-                                wh.abort();
-                                let _ = wh.await;
-                            }
+                            if let Some(wh) = writer_handle.take() {
+ stop_writer(wh, flush_timeout, &outgoing_lc).await;
+ }
 
                             let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                             exit_code = status.and_then(exit_status_code);
@@ -658,12 +655,9 @@ impl StdioChannelCore {
                                     if let Ok(req) = close_rx.await {
                                         closed_lc.store(true, Ordering::Release);
                                         outgoing_lc.mark_closing();
-                                        if let Some(mut wh) = writer_handle.take()
-                                            && tokio::time::timeout(req.flush_timeout, &mut wh).await.is_err()
-                                        {
-                                            wh.abort();
-                                            let _ = wh.await;
-                                        }
+                                        if let Some(wh) = writer_handle.take() {
+ stop_writer(wh, req.flush_timeout, &outgoing_lc).await;
+ }
                                         managed.sweep_group(req.terminate_timeout).await;
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;
@@ -695,12 +689,9 @@ impl StdioChannelCore {
                                                 None,
                                             ),
                                         };
-                                        if let Some(mut wh) = writer_handle.take()
-                                            && tokio::time::timeout(flush_timeout, &mut wh).await.is_err()
-                                        {
-                                            wh.abort();
-                                            let _ = wh.await;
-                                        }
+                                        if let Some(wh) = writer_handle.take() {
+ stop_writer(wh, flush_timeout, &outgoing_lc).await;
+ }
                                         let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                                         exit_code = status.and_then(exit_status_code);
                                         if let Some(sh) = stderr_handle.take() {
@@ -821,8 +812,10 @@ impl StdioChannelCore {
             let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
-            let write_is_socket = is_socket_fd(owned_w.as_raw_fd());
-            let mut writer_handle = if write_is_fifo {
+            // Shutting down a socket ends it for everyone who has it. Our own stdout may also be used
+            // by `print()`, stderr or child processes.
+            let write_is_socket = allow_nonblocking_fifo && is_socket_fd(owned_w.as_raw_fd());
+            let writer_handle = if write_is_fifo {
                 if let Err(e) = set_nonblocking(owned_w.as_raw_fd()) {
                     let _ = init_tx.send(Err(e));
                     return;
@@ -946,10 +939,7 @@ impl StdioChannelCore {
                             Err(_) => (Duration::from_millis(200), None),
                         };
                         outgoing_lc.mark_closing();
-                        if tokio::time::timeout(flush_timeout, &mut writer_handle).await.is_err() {
-                            writer_handle.abort();
-                            let _ = writer_handle.await;
-                        }
+                        stop_writer(writer_handle, flush_timeout, &outgoing_lc).await;
                         reader_handle.abort();
                         if let Some(r) = &rec_lc {
                             r.flush();
@@ -973,10 +963,7 @@ impl StdioChannelCore {
                         closed_lc.store(true, Ordering::Release);
                         signal_wake_pipe(reader_wake_w.take());
                         outgoing_lc.mark_closing();
-                        if tokio::time::timeout(flush_timeout, &mut writer_handle).await.is_err() {
-                            writer_handle.abort();
-                            let _ = writer_handle.await;
-                        }
+                        stop_writer(writer_handle, flush_timeout, &outgoing_lc).await;
                         if let Some(tx) = done_tx {
                             let _ = tx.send(None);
                         }
@@ -1246,6 +1233,20 @@ impl Drop for StdioChannelCore {
                 done: done_tx,
             });
         }
+    }
+}
+
+/// Lets the writer finish within `timeout`, then stops it, which closes its descriptor (unless
+/// another thread is just writing to it), and tells those who wait for a flush.
+async fn stop_writer(
+    mut writer: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+    outgoing: &OutgoingQueue,
+) {
+    if tokio::time::timeout(timeout, &mut writer).await.is_err() {
+        writer.abort();
+        let _ = writer.await;
+        outgoing.fail_all("Channel closed".into());
     }
 }
 
@@ -1765,8 +1766,9 @@ impl AsyncWrite for AsyncFdWriter {
         loop {
             let mut guard = std::task::ready!(self.inner.poll_write_ready(cx))?;
             match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {}
                 Ok(result) => return std::task::Poll::Ready(result),
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }

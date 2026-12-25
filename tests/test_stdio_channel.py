@@ -9,6 +9,7 @@ import gc
 import json
 import os
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -664,3 +665,54 @@ async def test_content_length_truncated_eof_is_reported(
         for fd in (r, w, r2, w2):
             if fd >= 0:
                 os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix descriptors")
+async def test_close_tells_a_waiting_flush_that_writing_stopped() -> None:
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    channel = StdioChannel.from_fds(a_r, a_w)
+    for fd in (a_r, a_w):
+        os.close(fd)
+    try:
+        for _ in range(4):  # the second flush is still in the queue
+            channel.send_nowait(b"[" + b"1" * 500_000 + b"]")
+        flushes = [asyncio.create_task(channel.flush(timeout=20.0)) for _ in range(2)]
+        await asyncio.sleep(0.05)
+        await channel.close(flush_timeout=0.05)
+        results = await asyncio.wait_for(
+            asyncio.gather(*flushes, return_exceptions=True), timeout=5.0
+        )
+        assert [type(result) for result in results] == [ChannelClosedError] * 2
+    finally:
+        os.close(b_r)
+        os.close(b_w)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix descriptors")
+async def test_stdout_can_be_used_after_a_stdio_channel_on_a_socket() -> None:
+    """Node.js gives its child processes sockets as stdin and stdout."""
+    script = """
+import asyncio
+from stdiorpc import StdioChannel
+
+async def main():
+    async with StdioChannel.stdio() as channel:
+        await channel.send(b'{"n":1}', flush=True)
+
+asyncio.run(main())
+print("done", flush=True)
+"""
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", script, stdin=theirs.fileno(), stdout=theirs.fileno()
+            )
+
+        def read_all() -> bytes:
+            return b"".join(iter(lambda: ours.recv(65536), b""))
+
+        received = await asyncio.wait_for(asyncio.to_thread(read_all), timeout=10.0)
+        assert received == b'{"n":1}\ndone\n'
+        assert await process.wait() == 0
