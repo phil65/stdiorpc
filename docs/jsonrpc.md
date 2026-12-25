@@ -59,7 +59,8 @@ async with JsonRpcChannel.spawn([sys.executable, "server.py"]) as rpc:
 - Exceptions in a notification handler go to `on_handler_error`, or are logged.
 - `current_request_id.get()` is the id of the request being handled.
 - `request()` returns only after the handlers of notifications that came before the response are done.
-  `await rpc.wait_for_notifications()` waits for those still running.
+  `await rpc.wait_for_notifications()` waits for those still running. Notification handlers that
+  would wait for each other this way take turns: the one whose answer came first goes on.
 
 ## Cancelling
 

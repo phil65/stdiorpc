@@ -28,7 +28,8 @@ uv run --no-sync ty check python tests
   `channel.rs` (pipes, buffers, the shared `stdiorpc-io` Tokio thread), `rpc.rs`, `recorder.rs`.
 - `src/lib.rs`: the PyO3 bindings (`stdiorpc._core`), as thin as possible.
 - `python/stdiorpc/`: the asyncio API. `channel.py` (`StdioChannel`) is layer 1, `rpc.py`
-  (`JsonRpcChannel`) layer 2.
+  (`JsonRpcChannel`) layer 2. `_notifications.py` decides who waits for which notification
+  handlers.
 
 ## Rules
 

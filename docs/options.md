@@ -51,6 +51,12 @@ The skip reasons are `invalid_utf8`, `non_json`, `oversized`, `invalid_header` (
 Then it sends SIGTERM and, after `terminate_timeout` seconds, SIGKILL. On Unix, with `kill_on_exit`, both go
 to the whole process group. All three methods return the exit code.
 
+`close()` can be called more than once, also while another call is running: every call returns when the
+channel is closed, and the timeouts of the first one apply. Cancelling a call does not stop the closing. A
+`JsonRpcChannel` first cancels the running handlers and waits up to `flush_timeout` seconds for them, except
+for a handler that calls `close()` itself. `close()` also works from another event loop, for example when the
+channel was created in an `asyncio.run()` that is over; it does not wait for handlers then.
+
 ## Recording
 
 `record_path` appends every message in both directions to a JSON Lines file. `ts` is in milliseconds:

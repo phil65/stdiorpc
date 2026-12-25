@@ -372,6 +372,33 @@ async def test_signal_killed_child_reports_negative_signal() -> None:
     assert ch.returncode == code
 
 
+async def test_every_close_call_returns_the_exit_code() -> None:
+    ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(30)"])
+    cancelled = asyncio.create_task(ch.close(graceful_timeout=0.05))
+    first = asyncio.create_task(ch.close())
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    code = await asyncio.wait_for(ch.close(), timeout=10.0)
+    assert code is not None and code != 0
+    assert await first == code
+    assert await ch.close() == ch.returncode == code
+    assert cancelled.cancelled()
+
+
+@pytest.mark.parametrize("channel_type", [StdioChannel, JsonRpcChannel])
+def test_close_after_the_loop_of_the_channel_was_closed(
+    channel_type: type[StdioChannel | JsonRpcChannel],
+) -> None:
+    async def spawn() -> StdioChannel | JsonRpcChannel:
+        return channel_type.spawn([sys.executable, "-c", "import time; time.sleep(30)"])
+
+    ch = asyncio.run(spawn())
+    code = asyncio.run(asyncio.wait_for(ch.close(graceful_timeout=0.05), timeout=10.0))
+    assert code is not None and code != 0
+    assert ch.returncode == code
+    assert asyncio.run(asyncio.wait_for(ch.close(), timeout=10.0)) == code
+
+
 async def test_env_none_removes_inherited_var(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STDIORPC_STRIP_ME", "secret")
     script = "import json, os; print(json.dumps({'val': os.environ.get('STDIORPC_STRIP_ME')}))"

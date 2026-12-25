@@ -365,6 +365,31 @@ def test_close_in_a_later_exit_hook_ends_the_agent(kill_on_exit: bool) -> None:
         _kill(pids)
 
 
+def test_close_in_a_later_exit_hook_after_a_cancelled_close() -> None:
+    """The answer to the first call is lost at exit; the second one must not wait for it."""
+    code = textwrap.dedent(
+        """
+        import asyncio, atexit, sys
+
+        loop = asyncio.new_event_loop()
+        atexit.register(lambda: print(loop.run_until_complete(ch.close())))
+        from stdiorpc import StdioChannel
+
+        async def main():
+            ch = StdioChannel.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+            closing = asyncio.create_task(ch.close(graceful_timeout=0.5))
+            await asyncio.sleep(0)
+            closing.cancel()
+            return ch
+
+        ch = loop.run_until_complete(main())
+        """
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=25)
+    assert proc.returncode == 0, proc.stderr
+    assert int(proc.stdout) != 0
+
+
 @posix_only
 async def test_leftovers_get_sigterm_once(tmp_path) -> None:
     """A second SIGTERM means "abort" to many programs: it must not cut their cleanup short."""
