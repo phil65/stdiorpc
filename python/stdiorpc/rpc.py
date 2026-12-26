@@ -152,11 +152,14 @@ def _extract_skipped_response_id(preview: bytes) -> int | None:
 
 
 def _extract_invalid_response_id(raw: bytes) -> int | None:
+    """The id of a response that can't be used. A JSON line of a log can have an `id`, too."""
     try:
         parsed = json.loads(raw)
     except Exception:
         return None
     if not isinstance(parsed, dict) or "method" in parsed:
+        return None
+    if parsed.keys().isdisjoint(("jsonrpc", "result", "error")):
         return None
     req_id = parsed.get("id")
     if isinstance(req_id, int) and not isinstance(req_id, bool):

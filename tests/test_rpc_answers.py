@@ -404,6 +404,7 @@ async def test_other_output_of_a_peer_is_not_logged(caplog: pytest.LogCaptureFix
     async with _open() as (channel, peer):
         request = asyncio.create_task(channel.request("m"))
         await peer.read()
-        peer.write("Listening on stdio", '{"level":"info"}', {"id": 1, "result": 1})
+        log_line = '{"level":"info","id":1,"msg":"starting"}'
+        peer.write("Listening on stdio", log_line, {"id": 1, "result": 1})
         assert await _bounded(request) == b"1"
     assert not caplog.records
