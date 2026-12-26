@@ -7,6 +7,10 @@ use serde_json::value::RawValue;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RpcId {
     Int(i64),
+    /// Arbitrary-precision JSON integer outside `i64` range (kept as raw JSON digits).
+    BigInt(String),
+    /// Non-integer finite JSON number such as `1.5` or `2.0` (kept as raw JSON text).
+    Number(String),
     Str(String),
     Null,
     Invalid,
@@ -63,6 +67,16 @@ struct RawEnvelope<'a> {
     error: Option<&'a RawValue>,
 }
 
+fn is_json_integer_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let digits = if bytes.first() == Some(&b'-') {
+        &bytes[1..]
+    } else {
+        bytes
+    };
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
 fn parse_id(raw: &RawValue) -> RpcId {
     let s = raw.get().trim();
     if s == "null" {
@@ -79,7 +93,30 @@ fn parse_id(raw: &RawValue) -> RpcId {
     if let Ok(n) = s.parse::<i64>() {
         return RpcId::Int(n);
     }
+    if matches!(s.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+        if is_json_integer_literal(s) {
+            return RpcId::BigInt(s.to_owned());
+        }
+        if s.parse::<f64>().is_ok_and(f64::is_finite) {
+            return RpcId::Number(s.to_owned());
+        }
+    }
     RpcId::Invalid
+}
+
+/// Normalizes an integral floating-point response id (e.g. `1.0` or `1e2`) to `RpcId::Int`
+/// when it represents an exact `i64` integer, so peers that echo integer ids as floats still
+/// match pending requests.
+fn normalize_response_id(id: RpcId) -> RpcId {
+    if let RpcId::Number(ref s) = id
+        && let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+    {
+        return RpcId::Int(f as i64);
+    }
+    id
 }
 
 /// Parses a single JSON-RPC 2.0 frame without allocating a DOM for `params`, `result`, or `error`.
@@ -119,7 +156,7 @@ pub fn parse_rpc_frame(raw: &[u8]) -> RpcFrame {
             (None, None) => RpcFrame::Invalid(trimmed.to_vec()),
         }
     } else if let Some(id_raw) = env.id {
-        let id = parse_id(id_raw);
+        let id = normalize_response_id(parse_id(id_raw));
         // JSON-RPC 1.0 requires `"error": null` in a successful response, and some servers still
         // send it.
         let is_error = |err: &&RawValue| err.get() != "null" || env.result.is_none();
@@ -146,6 +183,9 @@ fn write_rpc_id(id: &RpcId, out: &mut Vec<u8>) {
         RpcId::Int(n) => {
             use std::io::Write;
             let _ = write!(out, "{n}");
+        }
+        RpcId::BigInt(raw) | RpcId::Number(raw) => {
+            out.extend_from_slice(raw.as_bytes());
         }
         RpcId::Str(s) => {
             let _ = serde_json::to_writer(&mut *out, s);
@@ -382,6 +422,41 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).unwrap(),
             r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"Cancelled","data":{"why":"user"}}}"#
+        );
+    }
+
+    #[test]
+    fn preserves_big_int_and_float_ids_and_normalizes_integral_response_ids() {
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}"#),
+            RpcFrame::Request {
+                id: RpcId::BigInt("9223372036854775808".into()),
+                method: "ping".into(),
+                params: None,
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#),
+            RpcFrame::Request {
+                id: RpcId::Number("1.5".into()),
+                method: "ping".into(),
+                params: None,
+            }
+        );
+        assert_eq!(
+            parse_rpc_frame(br#"{"jsonrpc":"2.0","id":1.0,"result":true}"#),
+            RpcFrame::ResponseOk {
+                id: RpcId::Int(1),
+                result: b"true".to_vec(),
+            }
+        );
+        assert_eq!(
+            String::from_utf8(encode_rpc_response(
+                &RpcId::BigInt("9223372036854775808".into()),
+                b"1"
+            ))
+            .unwrap(),
+            r#"{"jsonrpc":"2.0","id":9223372036854775808,"result":1}"#
         );
     }
 }
