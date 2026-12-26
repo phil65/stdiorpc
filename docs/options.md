@@ -27,8 +27,10 @@ Only for `spawn()`:
 | `reject_windows_batch` | `True` | refuse to start `.bat` and `.cmd` files on Windows, where arguments could be injected into `cmd.exe` |
 
 The skip reasons are `invalid_utf8`, `non_json`, `oversized`, `invalid_header` (Content-Length) and, in a
-`JsonRpcChannel`, `invalid_rpc`. A program that can't be started raises the usual `OSError`, such as
-`FileNotFoundError`.
+`JsonRpcChannel`, `invalid_rpc` and `unknown_id`: an answer whose id is not that of a request, such as `null`
+from a peer that could not read one. Without `on_skipped`, a `JsonRpcChannel` logs a warning for `unknown_id`,
+and for `oversized` and `invalid_utf8` unless a request of ours fails with it. A program that can't be started
+raises the usual `OSError`, such as `FileNotFoundError`.
 
 ## State
 

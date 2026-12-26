@@ -9,7 +9,7 @@ description = "Pure-Rust framed stdio transport (NDJSON + Content-Length) and ze
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-tokio = { version = "1", features = [
+tokio = { version = "1.53.3", features = [
   "fs",
   "io-util",
   "macros",

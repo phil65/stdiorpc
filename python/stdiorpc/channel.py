@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import contextvars
 import logging
 import os
 import weakref
@@ -160,6 +161,9 @@ class StdioChannel:
     ) -> None:
         self._native = native
         self._loop = loop
+        # Callbacks see the context variables of the code that opened the channel, as those of
+        # asyncio's transports do. Each gets a copy: what it sets is not for the next one.
+        self._context = contextvars.copy_context()
         self._on_stderr = on_stderr
         self._on_skipped = on_skipped
         self._buffer: deque[bytes] = deque()
@@ -290,12 +294,12 @@ class StdioChannel:
             tag = item[0]
             if tag == EV_STDERR and self._on_stderr is not None:
                 try:
-                    self._on_stderr(item[1])
+                    self._context.copy().run(self._on_stderr, item[1])
                 except Exception:
                     logger.exception("StdioChannel on_stderr callback failed")
             elif tag == EV_SKIPPED and self._on_skipped is not None:
                 try:
-                    self._on_skipped(item[1], item[2])
+                    self._context.copy().run(self._on_skipped, item[1], item[2])
                 except Exception:
                     logger.exception("StdioChannel on_skipped callback failed")
 

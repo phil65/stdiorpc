@@ -37,10 +37,11 @@ fn exit_status_code(status: ExitStatus) -> Option<i32> {
     }
 }
 
-/// Dedicated single-threaded Tokio reactor shared by all channels in the process.
-pub fn io_runtime() -> &'static tokio::runtime::Handle {
-    static HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
-    HANDLE.get_or_init(|| {
+static IO_RUNTIME: OnceLock<(u32, tokio::runtime::Handle)> = OnceLock::new();
+
+fn io_runtime_entry() -> &'static (u32, tokio::runtime::Handle) {
+    IO_RUNTIME.get_or_init(|| {
+        let pid = std::process::id();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("stdiorpc-io".into())
@@ -54,8 +55,27 @@ pub fn io_runtime() -> &'static tokio::runtime::Handle {
                 rt.block_on(std::future::pending::<()>());
             })
             .expect("failed to spawn stdiorpc-io thread");
-        rx.recv().expect("stdiorpc-io thread failed to initialize")
+        let handle = rx.recv().expect("stdiorpc-io thread failed to initialize");
+        (pid, handle)
     })
+}
+
+/// Dedicated single-threaded Tokio reactor shared by all channels in the process.
+pub fn io_runtime() -> &'static tokio::runtime::Handle {
+    &io_runtime_entry().1
+}
+
+/// Returns the shared I/O runtime handle, or `ChannelError::Forked` if the current process
+/// was forked after the runtime thread was started in a parent process.
+fn try_io_runtime() -> Result<&'static tokio::runtime::Handle, ChannelError> {
+    let (init_pid, handle) = io_runtime_entry();
+    if std::process::id() != *init_pid {
+        return Err(ChannelError::Forked(
+            "stdiorpc cannot be used in a forked process after channels were opened in the parent"
+                .into(),
+        ));
+    }
+    Ok(handle)
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +120,17 @@ pub enum ControlEvent {
 pub enum ChannelEvent {
     Frame(Vec<u8>),
     Rpc(RpcFrame),
-    Eof { returncode: Option<i32> },
+    /// Writing failed: these requests were not sent, or not completely.
+    WriteFailed {
+        request_ids: Vec<RpcId>,
+        error: String,
+    },
+    ProcessExited {
+        returncode: Option<i32>,
+    },
+    Eof {
+        returncode: Option<i32>,
+    },
 }
 
 impl ChannelEvent {
@@ -119,7 +149,7 @@ impl ChannelEvent {
                 RpcFrame::Invalid(b) => b.len(),
                 RpcFrame::InvalidMethodRequest { .. } | RpcFrame::Batch => 16,
             },
-            Self::Eof { .. } => 8,
+            Self::WriteFailed { .. } | Self::ProcessExited { .. } | Self::Eof { .. } => 8,
         }
     }
 }
@@ -149,13 +179,15 @@ pub enum ChannelError {
     Closed(String),
     /// Nothing is lost: the channel stays open and what is queued is still written.
     Timeout(String),
+    /// Shared I/O thread does not exist in a child process created by `fork()`.
+    Forked(String),
     Io(io::Error),
 }
 
 impl std::fmt::Display for ChannelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Closed(msg) | Self::Timeout(msg) => write!(f, "{msg}"),
+            Self::Closed(msg) | Self::Timeout(msg) | Self::Forked(msg) => write!(f, "{msg}"),
             Self::Io(err) => write!(f, "{err}"),
         }
     }
@@ -164,7 +196,10 @@ impl std::fmt::Display for ChannelError {
 impl std::error::Error for ChannelError {}
 
 enum OutgoingItem {
-    Data(Vec<u8>),
+    Data {
+        bytes: Vec<u8>,
+        request_id: Option<RpcId>,
+    },
     Flush(oneshot::Sender<Result<(), String>>),
 }
 
@@ -191,7 +226,7 @@ impl OutgoingQueue {
         }
     }
 
-    fn push_data(&self, bytes: Vec<u8>) -> Result<(), ChannelError> {
+    fn push_data(&self, bytes: Vec<u8>, request_id: Option<RpcId>) -> Result<(), ChannelError> {
         let mut st = self.state.lock().unwrap();
         if let Some(err) = &st.error {
             return Err(ChannelError::Closed(err.clone()));
@@ -199,7 +234,7 @@ impl OutgoingQueue {
         if st.closed {
             return Err(ChannelError::Closed("Channel closed".into()));
         }
-        st.queue.push_back(OutgoingItem::Data(bytes));
+        st.queue.push_back(OutgoingItem::Data { bytes, request_id });
         drop(st);
         self.notify.notify_one();
         Ok(())
@@ -237,19 +272,30 @@ impl OutgoingQueue {
         st.closed || st.error.is_some()
     }
 
-    fn fail_all(&self, msg: String) {
+    fn fail_all(&self, msg: String) -> Vec<RpcId> {
+        let mut failed_ids = Vec::new();
         let mut st = self.state.lock().unwrap();
         if st.error.is_none() {
             st.error = Some(msg.clone());
         }
         st.closed = true;
         while let Some(item) = st.queue.pop_front() {
-            if let OutgoingItem::Flush(tx) = item {
-                let _ = tx.send(Err(msg.clone()));
+            match item {
+                OutgoingItem::Flush(tx) => {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                OutgoingItem::Data {
+                    request_id: Some(id),
+                    ..
+                } => failed_ids.push(id),
+                OutgoingItem::Data {
+                    request_id: None, ..
+                } => {}
             }
         }
         drop(st);
         self.notify.notify_one();
+        failed_ids
     }
 }
 
@@ -327,17 +373,19 @@ impl IncomingQueue {
         }
     }
 
+    fn has_space(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.events.len() < self.max_frames && st.buffered_bytes < self.max_bytes
+    }
+
     async fn wait_for_space(&self) {
         loop {
             if self.is_discarding() {
                 return;
             }
             let notified = self.space_notify.notified();
-            {
-                let st = self.state.lock().unwrap();
-                if st.events.len() < self.max_frames && st.buffered_bytes < self.max_bytes {
-                    return;
-                }
+            if self.has_space() {
+                return;
             }
             notified.await;
         }
@@ -465,6 +513,9 @@ struct CloseRequest {
     done: oneshot::Sender<Option<i32>>,
 }
 
+/// How long stdout must be quiet after the exit of the child to count as left to others.
+const EXIT_QUIET: Duration = Duration::from_millis(200);
+
 const NO_RETURNCODE: i32 = i32::MIN;
 
 pub struct StdioChannelCore {
@@ -489,6 +540,7 @@ impl StdioChannelCore {
         channel_cfg: ChannelConfig,
         waker: Option<WakeCallback>,
     ) -> Result<Self, ChannelError> {
+        let rt = try_io_runtime()?;
         let recorder = match &channel_cfg.record_path {
             Some(path) => Some(Arc::new(
                 WireRecorder::open(path).map_err(ChannelError::Io)?,
@@ -496,7 +548,6 @@ impl StdioChannelCore {
             None => None,
         };
 
-        let rt = io_runtime();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let cfg_clone = channel_cfg.clone();
         let rec_clone = recorder.clone();
@@ -529,9 +580,8 @@ impl StdioChannelCore {
             let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
-            let writer_handle = tokio::spawn(run_writer(
-                stdin,
-                outgoing.clone(),
+            let writer_handle = tokio::spawn(run_writer(stdin, cfg!(windows), outgoing.clone(),
+                incoming.clone(),
                 stats.clone(),
                 rec_clone.clone(),
             ));
@@ -559,6 +609,7 @@ impl StdioChannelCore {
             let incoming_lc = incoming.clone();
             let outgoing_lc = outgoing.clone();
             let returncode_lc = returncode.clone();
+            let stats_lc = stats.clone();
             let closed_lc = closed.clone();
             let rec_lc = rec_clone.clone();
             tokio::spawn(async move {
@@ -567,6 +618,10 @@ impl StdioChannelCore {
                 let mut writer_handle = Some(writer_handle);
                 let mut child_exited = false;
                 let mut exit_code: Option<i32> = None;
+                let mut exit_notice_sent = false;
+                let mut bytes_seen = 0;
+                let exit_grace = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(exit_grace);
 
                 let finish_exit = |code: Option<i32>,
                                    rc: &AtomicI32,
@@ -591,6 +646,26 @@ impl StdioChannelCore {
                             // its process group is stopped too (this also ends a stdout that a
                             // leftover grandchild kept open).
                             managed.start_sweep(DEFAULT_GROUP_GRACE);
+                            // Give the stdout reader time to drain what was written before the
+                            // exit; if stdout is still held open then (e.g. a daemon or
+                            // `kill_on_exit=False`), notify RPC channels that the peer exited.
+                            exit_grace.as_mut().reset(tokio::time::Instant::now() + EXIT_QUIET);
+                        }
+                        () = &mut exit_grace, if child_exited && !exit_notice_sent => {
+                            // Answers can still be in the pipe while Python is slow to take
+                            // messages, so the reader must have waited in vain.
+                            let bytes_in = stats_lc.bytes_in.load(Ordering::Relaxed);
+                            if bytes_in != bytes_seen || !incoming_lc.has_space() {
+                                bytes_seen = bytes_in;
+                                exit_grace
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + EXIT_QUIET);
+                                continue;
+                            }
+                            exit_notice_sent = true;
+                            incoming_lc.push_data([ChannelEvent::ProcessExited {
+                                returncode: exit_code,
+                            }]);
                         }
                         req = &mut close_rx => {
                             closed_lc.store(true, Ordering::Release);
@@ -606,7 +681,7 @@ impl StdioChannelCore {
                             };
                             outgoing_lc.mark_closing();
                             if let Some(wh) = writer_handle.take() {
-                                let _ = tokio::time::timeout(flush_timeout, wh).await;
+                                stop_writer(wh, flush_timeout, &outgoing_lc).await;
                             }
 
                             let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
@@ -656,7 +731,7 @@ impl StdioChannelCore {
                                         closed_lc.store(true, Ordering::Release);
                                         outgoing_lc.mark_closing();
                                         if let Some(wh) = writer_handle.take() {
-                                            let _ = tokio::time::timeout(req.flush_timeout, wh).await;
+                                            stop_writer(wh, req.flush_timeout, &outgoing_lc).await;
                                         }
                                         managed.sweep_group(req.terminate_timeout).await;
                                         if let Some(sh) = stderr_handle.take() {
@@ -690,7 +765,7 @@ impl StdioChannelCore {
                                             ),
                                         };
                                         if let Some(wh) = writer_handle.take() {
-                                            let _ = tokio::time::timeout(flush_timeout, wh).await;
+                                            stop_writer(wh, flush_timeout, &outgoing_lc).await;
                                         }
                                         let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
                                         exit_code = status.and_then(exit_status_code);
@@ -771,6 +846,8 @@ impl StdioChannelCore {
     ) -> Result<Self, ChannelError> {
         use std::os::fd::{AsRawFd, FromRawFd};
 
+        let rt = try_io_runtime()?;
+
         let dup_r = unsafe { libc::dup(read_fd) };
         if dup_r < 0 {
             return Err(ChannelError::Io(io::Error::last_os_error()));
@@ -793,7 +870,6 @@ impl StdioChannelCore {
         let read_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_r.as_raw_fd());
         let write_is_fifo = allow_nonblocking_fifo && is_fifo_fd(owned_w.as_raw_fd());
 
-        let rt = io_runtime();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let cfg_clone = channel_cfg.clone();
         let rec_clone = recorder.clone();
@@ -812,6 +888,9 @@ impl StdioChannelCore {
             let (exit_tx, exit_rx) = watch::channel::<Option<Option<i32>>>(None);
             let (close_tx, mut close_rx) = oneshot::channel::<CloseRequest>();
 
+            // Shutting down a socket ends it for everyone who has it. Our own stdout may also be used
+            // by `print()`, stderr or child processes.
+            let write_is_socket = allow_nonblocking_fifo && is_socket_fd(owned_w.as_raw_fd());
             let writer_handle = if write_is_fifo {
                 if let Err(e) = set_nonblocking(owned_w.as_raw_fd()) {
                     let _ = init_tx.send(Err(e));
@@ -820,7 +899,9 @@ impl StdioChannelCore {
                 match tokio::net::unix::pipe::Sender::from_owned_fd(owned_w) {
                     Ok(sender) => tokio::spawn(run_writer(
                         sender,
+                        false,
                         outgoing.clone(),
+                        incoming.clone(),
                         stats.clone(),
                         rec_clone.clone(),
                     )),
@@ -829,19 +910,58 @@ impl StdioChannelCore {
                         return;
                     }
                 }
+            } else if is_nonblocking(owned_w.as_raw_fd()) {
+                let std_file = std::fs::File::from(owned_w);
+                // SAFETY: `std_file` owns `owned_w` exclusively and keeps the fd open for the
+                // lifetime of the `AsyncFd`.
+                match unsafe {
+                    tokio::io::unix::AsyncFd::register_with_interest(
+                        std_file,
+                        tokio::io::Interest::WRITABLE,
+                    )
+                } {
+                    Ok(async_fd) => tokio::spawn(run_writer(
+                        AsyncFdWriter {
+                            inner: async_fd,
+                            is_socket: write_is_socket,
+                        },
+                        false,
+                        outgoing.clone(),
+                        incoming.clone(),
+                        stats.clone(),
+                        rec_clone.clone(),
+                    )),
+                    Err(err) => {
+                        let (std_file, _) = err.into_parts();
+                        let file = SocketAwareFileWriter::new(std_file, write_is_socket);
+                        tokio::spawn(run_writer(
+                            file,
+                            true,
+                            outgoing.clone(),
+                            incoming.clone(),
+                            stats.clone(),
+                            rec_clone.clone(),
+                        ))
+                    }
+                }
             } else {
-                let file = tokio::fs::File::from_std(std::fs::File::from(owned_w));
+                let file =
+                    SocketAwareFileWriter::new(std::fs::File::from(owned_w), write_is_socket);
                 tokio::spawn(run_writer(
                     file,
+                    true,
                     outgoing.clone(),
+                    incoming.clone(),
                     stats.clone(),
                     rec_clone.clone(),
                 ))
             };
 
             let (eof_tx, eof_rx) = oneshot::channel::<()>();
+            let mut reader_wake_w: Option<std::os::fd::OwnedFd> = None;
             let reader_handle = if read_is_fifo {
                 if let Err(e) = set_nonblocking(owned_r.as_raw_fd()) {
+                    writer_handle.abort();
                     let _ = init_tx.send(Err(e));
                     return;
                 }
@@ -855,6 +975,7 @@ impl StdioChannelCore {
                         Some(eof_tx),
                     )),
                     Err(e) => {
+                        writer_handle.abort();
                         let _ = init_tx.send(Err(e));
                         return;
                     }
@@ -862,6 +983,15 @@ impl StdioChannelCore {
             } else {
                 // Blocking fd read on a dedicated daemon thread avoids blocking Tokio's pool
                 // and avoids setting O_NONBLOCK on shared stdio descriptors.
+                let (wake_r, wake_w) = match make_wake_pipe() {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        writer_handle.abort();
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                reader_wake_w = Some(wake_w);
                 let std_file = std::fs::File::from(owned_r);
                 let cfg_r = cfg_clone.clone();
                 let inc_r = incoming.clone();
@@ -871,7 +1001,9 @@ impl StdioChannelCore {
                     let _ = std::thread::Builder::new()
                         .name("stdiorpc-fd-in".into())
                         .spawn(move || {
-                            run_blocking_reader(std_file, cfg_r, inc_r, stats_r, rec_r, eof_tx);
+                            run_blocking_reader(
+                                std_file, wake_r, cfg_r, inc_r, stats_r, rec_r, eof_tx,
+                            );
                         });
                 })
             };
@@ -885,12 +1017,13 @@ impl StdioChannelCore {
                     req = &mut close_rx => {
                         closed_lc.store(true, Ordering::Release);
                         incoming_lc.set_discard_data();
+                        signal_wake_pipe(reader_wake_w.take());
                         let (flush_timeout, done_tx) = match req {
                             Ok(r) => (r.flush_timeout, Some(r.done)),
                             Err(_) => (Duration::from_millis(200), None),
                         };
                         outgoing_lc.mark_closing();
-                        let _ = tokio::time::timeout(flush_timeout, writer_handle).await;
+                        stop_writer(writer_handle, flush_timeout, &outgoing_lc).await;
                         reader_handle.abort();
                         if let Some(r) = &rec_lc {
                             r.flush();
@@ -907,11 +1040,16 @@ impl StdioChannelCore {
                         }
                         let _ = exit_tx.send(Some(None));
                         incoming_lc.push_data([ChannelEvent::Eof { returncode: None }]);
-                        if let Ok(req) = close_rx.await {
-                            closed_lc.store(true, Ordering::Release);
-                            outgoing_lc.mark_closing();
-                            let _ = tokio::time::timeout(req.flush_timeout, writer_handle).await;
-                            let _ = req.done.send(None);
+                        let (flush_timeout, done_tx) = match close_rx.await {
+                            Ok(r) => (r.flush_timeout, Some(r.done)),
+                            Err(_) => (Duration::from_millis(200), None),
+                        };
+                        closed_lc.store(true, Ordering::Release);
+                        signal_wake_pipe(reader_wake_w.take());
+                        outgoing_lc.mark_closing();
+                        stop_writer(writer_handle, flush_timeout, &outgoing_lc).await;
+                        if let Some(tx) = done_tx {
+                            let _ = tx.send(None);
                         }
                     }
                 }
@@ -958,14 +1096,22 @@ impl StdioChannelCore {
         self.outgoing.is_closed()
     }
 
-    pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
+    fn send_nowait_with_id(
+        &self,
+        payload: &[u8],
+        request_id: Option<RpcId>,
+    ) -> Result<(), ChannelError> {
         if let Some(rec) = &self.recorder {
             rec.record("out", payload);
         }
         let mut framed = Vec::with_capacity(payload.len() + 32);
         encode_frame_into(self.framing, payload, &mut framed);
         self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
-        self.outgoing.push_data(framed)
+        self.outgoing.push_data(framed, request_id)
+    }
+
+    pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
+        self.send_nowait_with_id(payload, None)
     }
 
     pub fn send_rpc_request(
@@ -975,7 +1121,7 @@ impl StdioChannelCore {
         params_json: Option<&[u8]>,
     ) -> Result<(), ChannelError> {
         let payload = encode_rpc_request(id, method, params_json);
-        self.send_nowait(&payload)
+        self.send_nowait_with_id(&payload, Some(id.clone()))
     }
 
     pub fn send_rpc_notification(
@@ -1015,9 +1161,10 @@ impl StdioChannelCore {
     }
 
     pub fn flush_blocking(&self, timeout: Duration) -> Result<(), ChannelError> {
+        let rt = try_io_runtime()?;
         let rx = self.outgoing.push_flush()?;
         let (tx_done, rx_done) = std::sync::mpsc::channel();
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let res = match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(msg))) => Err(ChannelError::Closed(msg)),
@@ -1036,8 +1183,9 @@ impl StdioChannelCore {
         timeout: Duration,
         callback: Box<dyn FnOnce(Result<(), ChannelError>) + Send>,
     ) -> Result<(), ChannelError> {
+        let rt = try_io_runtime()?;
         let rx = self.outgoing.push_flush()?;
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let res = match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(inner)) => inner.map_err(ChannelError::Closed),
                 Ok(Err(_)) => Err(ChannelError::Closed("Writer stopped".into())),
@@ -1059,7 +1207,14 @@ impl StdioChannelCore {
             callback(Ok(code));
             return;
         }
-        io_runtime().spawn(async move {
+        let Ok(rt) = try_io_runtime() else {
+            callback(Err(
+                "stdiorpc cannot be used in a forked process after channels were opened in the parent"
+                    .into(),
+            ));
+            return;
+        };
+        rt.spawn(async move {
             let fut = async {
                 loop {
                     if let Some(code) = *rx.borrow() {
@@ -1120,9 +1275,12 @@ impl StdioChannelCore {
         graceful_timeout: Duration,
         terminate_timeout: Duration,
     ) -> Option<i32> {
+        let Ok(rt) = try_io_runtime() else {
+            return self.returncode();
+        };
         let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
-        io_runtime().spawn(async move {
+        rt.spawn(async move {
             let _ = sync_tx.send(closed.await);
         });
         sync_rx.recv().ok().flatten()
@@ -1135,8 +1293,12 @@ impl StdioChannelCore {
         terminate_timeout: Duration,
         callback: Box<dyn FnOnce(Option<i32>) + Send>,
     ) {
+        let Ok(rt) = try_io_runtime() else {
+            callback(self.returncode());
+            return;
+        };
         let closed = self.request_close(flush_timeout, graceful_timeout, terminate_timeout);
-        io_runtime().spawn(async move { callback(closed.await) });
+        rt.spawn(async move { callback(closed.await) });
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
@@ -1182,25 +1344,71 @@ impl Drop for StdioChannelCore {
     }
 }
 
+/// Lets the writer finish within `timeout`, then stops it, which closes its descriptor (unless
+/// another thread is just writing to it), and tells those who wait for a flush.
+async fn stop_writer(
+    mut writer: tokio::task::JoinHandle<()>,
+    timeout: Duration,
+    outgoing: &OutgoingQueue,
+) {
+    if tokio::time::timeout(timeout, &mut writer).await.is_err() {
+        writer.abort();
+        let _ = writer.await;
+        outgoing.fail_all("Channel closed".into());
+    }
+}
+
+/// Writes a batch. An error comes with how many of its bytes were written for sure: none if the
+/// writer is `buffered`, which means that another thread writes and reports errors later.
+async fn write_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buffered: bool,
+    batch: &[u8],
+) -> Result<(), (usize, io::Error)> {
+    let mut written = 0;
+    let err = loop {
+        if written == batch.len() {
+            match writer.flush().await {
+                Ok(()) => return Ok(()),
+                Err(err) => break err,
+            }
+        }
+        match writer.write(&batch[written..]).await {
+            Ok(0) => break io::ErrorKind::WriteZero.into(),
+            Ok(n) => written += n,
+            Err(err) => break err,
+        }
+    };
+    Err((if buffered { 0 } else { written }, err))
+}
+
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
+    buffered: bool,
     outgoing: Arc<OutgoingQueue>,
+    incoming: Arc<IncomingQueue>,
     stats: Arc<AtomicStats>,
     recorder: Option<Arc<WireRecorder>>,
 ) {
     let mut batch_buf = Vec::with_capacity(64 * 1024);
+    // The requests in this batch, and where they end.
+    let mut batch_req_ids: Vec<(RpcId, usize)> = Vec::new();
     let mut flushes: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
 
     loop {
         batch_buf.clear();
+        batch_req_ids.clear();
         flushes.clear();
 
         let should_exit = {
             let mut st = outgoing.state.lock().unwrap();
             while let Some(item) = st.queue.pop_front() {
                 match item {
-                    OutgoingItem::Data(bytes) => {
+                    OutgoingItem::Data { bytes, request_id } => {
                         batch_buf.extend_from_slice(&bytes);
+                        if let Some(id) = request_id {
+                            batch_req_ids.push((id, batch_buf.len()));
+                        }
                         if batch_buf.len() >= WRITE_BATCH_TARGET {
                             break;
                         }
@@ -1217,18 +1425,31 @@ async fn run_writer<W: AsyncWrite + Unpin>(
         };
 
         if !batch_buf.is_empty() {
-            if let Err(err) = writer.write_all(&batch_buf).await {
+            if let Err((written, err)) = write_batch(&mut writer, buffered, &batch_buf).await {
                 let msg = format!("Write failed: {err}");
                 for tx in flushes.drain(..) {
                     let _ = tx.send(Err(msg.clone()));
                 }
-                outgoing.fail_all(msg);
+                // The peer may still answer those it got completely.
+                batch_req_ids.retain(|&(_, end)| end > written);
+                let mut failed_ids: Vec<RpcId> =
+                    batch_req_ids.drain(..).map(|(id, _)| id).collect();
+                failed_ids.extend(outgoing.fail_all(msg.clone()));
+                if !failed_ids.is_empty() {
+                    incoming.push_data([ChannelEvent::WriteFailed {
+                        request_ids: failed_ids,
+                        error: msg,
+                    }]);
+                }
                 return;
             }
             stats
                 .bytes_out
                 .fetch_add(batch_buf.len() as u64, Ordering::Relaxed);
             stats.write_batches.fetch_add(1, Ordering::Relaxed);
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
         }
 
         if !flushes.is_empty() {
@@ -1237,7 +1458,13 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 for tx in flushes.drain(..) {
                     let _ = tx.send(Err(msg.clone()));
                 }
-                outgoing.fail_all(msg);
+                let failed_ids = outgoing.fail_all(msg.clone());
+                if !failed_ids.is_empty() {
+                    incoming.push_data([ChannelEvent::WriteFailed {
+                        request_ids: failed_ids,
+                        error: msg,
+                    }]);
+                }
                 return;
             }
             if let Some(rec) = &recorder {
@@ -1315,6 +1542,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1334,6 +1564,9 @@ async fn run_reader<R: AsyncRead + Unpin>(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1346,6 +1579,7 @@ async fn run_reader<R: AsyncRead + Unpin>(
 #[cfg(unix)]
 fn run_blocking_reader(
     mut file: std::fs::File,
+    wake_r: std::os::fd::OwnedFd,
     cfg: ChannelConfig,
     incoming: Arc<IncomingQueue>,
     stats: Arc<AtomicStats>,
@@ -1353,6 +1587,7 @@ fn run_blocking_reader(
     eof_tx: oneshot::Sender<()>,
 ) {
     use std::io::Read;
+    use std::os::fd::AsRawFd;
 
     let mut decoder = FrameDecoder::with_options(
         cfg.framing,
@@ -1366,14 +1601,32 @@ fn run_blocking_reader(
     let rpc_mode = cfg.rpc_mode;
 
     loop {
+        if incoming.is_discarding() {
+            break;
+        }
+        io_runtime().block_on(incoming.wait_for_space());
+        if incoming.is_discarding() {
+            break;
+        }
+        if !wait_readable_or_wake(file.as_raw_fd(), wake_r.as_raw_fd()) {
+            break;
+        }
+        if incoming.is_discarding() {
+            break;
+        }
         let n = match file.read(&mut read_buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::Interrupted
+                    || err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
         if incoming.is_discarding() {
-            continue;
+            break;
         }
         stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
         decoder.push_with(&read_buf[..n], |item| {
@@ -1390,6 +1643,9 @@ fn run_blocking_reader(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1409,6 +1665,9 @@ fn run_blocking_reader(
             incoming.push_control(ctrl_events.drain(..));
         }
         if !data_events.is_empty() {
+            if let Some(rec) = &recorder {
+                rec.flush();
+            }
             incoming.push_data(data_events.drain(..));
         }
     }
@@ -1549,6 +1808,21 @@ fn is_fifo_fd(fd: std::os::fd::RawFd) -> bool {
 }
 
 #[cfg(unix)]
+fn is_socket_fd(fd: std::os::fd::RawFd) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return false;
+    }
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+#[cfg(unix)]
+fn is_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && (flags & libc::O_NONBLOCK) != 0
+}
+
+#[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -1558,4 +1832,184 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn make_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [fds[0], fds[1]] {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        set_nonblocking(fd)?;
+    }
+    Ok((r, w))
+}
+
+#[cfg(unix)]
+fn signal_wake_pipe(wake_w: Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsRawFd;
+
+    if let Some(w) = wake_w {
+        let byte: u8 = 1;
+        let _ = unsafe { libc::write(w.as_raw_fd(), (&raw const byte).cast(), 1) };
+        drop(w);
+    }
+}
+
+#[cfg(unix)]
+fn wait_readable_or_wake(read_fd: std::os::fd::RawFd, wake_fd: std::os::fd::RawFd) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if fds[1].revents != 0 {
+            return false;
+        }
+        if fds[0].revents != 0 {
+            return true;
+        }
+    }
+}
+
+/// Async writer over an already-non-blocking Unix descriptor (e.g. an asyncio socket or
+/// non-blocking stdout), waiting on Tokio's reactor instead of failing on `EAGAIN`.
+#[cfg(unix)]
+struct AsyncFdWriter {
+    inner: tokio::io::unix::AsyncFd<std::fs::File>,
+    is_socket: bool,
+}
+
+#[cfg(unix)]
+impl AsyncFdWriter {
+    fn shutdown_socket(&self) {
+        if self.is_socket {
+            use std::os::fd::AsRawFd;
+            let _ = unsafe { libc::shutdown(self.inner.as_raw_fd(), libc::SHUT_WR) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for AsyncFdWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        use std::io::Write;
+        loop {
+            let mut guard = std::task::ready!(self.inner.poll_write_ready(cx))?;
+            match guard.try_io(|inner| inner.get_ref().write(buf)) {
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+                Ok(result) => return std::task::Poll::Ready(result),
+                Err(_would_block) => {}
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.shutdown_socket();
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AsyncFdWriter {
+    fn drop(&mut self) {
+        self.shutdown_socket();
+    }
+}
+
+/// Blocking file/socket writer wrapper that calls `shutdown(SHUT_WR)` on sockets when the write
+/// side finishes or is dropped, so the peer receives EOF even if the read half still holds the fd.
+#[cfg(unix)]
+struct SocketAwareFileWriter {
+    file: tokio::fs::File,
+    raw_fd: std::os::fd::RawFd,
+    is_socket: bool,
+}
+
+#[cfg(unix)]
+impl SocketAwareFileWriter {
+    fn new(std_file: std::fs::File, is_socket: bool) -> Self {
+        use std::os::fd::AsRawFd;
+        let raw_fd = std_file.as_raw_fd();
+        Self {
+            file: tokio::fs::File::from_std(std_file),
+            raw_fd,
+            is_socket,
+        }
+    }
+
+    fn shutdown_socket(&self) {
+        if self.is_socket {
+            let _ = unsafe { libc::shutdown(self.raw_fd, libc::SHUT_WR) };
+        }
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for SocketAwareFileWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.file).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = std::task::ready!(std::pin::Pin::new(&mut self.file).poll_shutdown(cx));
+        self.shutdown_socket();
+        std::task::Poll::Ready(res)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SocketAwareFileWriter {
+    fn drop(&mut self) {
+        self.shutdown_socket();
+    }
 }
