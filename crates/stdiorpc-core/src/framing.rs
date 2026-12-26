@@ -126,22 +126,48 @@ impl FrameDecoder {
     }
 
     pub fn finish_with<F: FnMut(DecodedSlice<'_>)>(&mut self, mut on_item: F) {
-        if self.framing == Framing::Ndjson && !self.discarding_line && !self.buf.is_empty() {
-            let trimmed = trim_ascii_ws(&self.buf);
-            if !trimmed.is_empty() {
-                if let Some(reason) = self.validate_ndjson_bytes(trimmed) {
-                    on_item(DecodedSlice::Skipped {
-                        reason,
-                        preview: preview_bytes(trimmed),
-                    });
-                } else {
-                    on_item(DecodedSlice::Frame(trimmed));
+        match self.framing {
+            Framing::Ndjson => {
+                if !self.discarding_line && !self.buf.is_empty() {
+                    let trimmed = trim_ascii_ws(&self.buf);
+                    if !trimmed.is_empty() {
+                        if let Some(reason) = self.validate_ndjson_bytes(trimmed) {
+                            on_item(DecodedSlice::Skipped {
+                                reason,
+                                preview: preview_bytes(trimmed),
+                            });
+                        } else {
+                            on_item(DecodedSlice::Frame(trimmed));
+                        }
+                    }
+                }
+            }
+            Framing::ContentLength => {
+                let avail = &self.buf[self.cl_pos..];
+                match self.cl_state {
+                    ClState::Headers => {
+                        let trimmed = trim_ascii_ws(avail);
+                        if !trimmed.is_empty() {
+                            on_item(DecodedSlice::Skipped {
+                                reason: SkipReason::InvalidHeader,
+                                preview: preview_bytes(trimmed),
+                            });
+                        }
+                    }
+                    ClState::Body { .. } => {
+                        on_item(DecodedSlice::Skipped {
+                            reason: SkipReason::NonJson,
+                            preview: preview_bytes(avail),
+                        });
+                    }
+                    ClState::DiscardBody { .. } => {}
                 }
             }
         }
         self.buf.clear();
         self.cl_pos = 0;
         self.discarding_line = false;
+        self.cl_state = ClState::Headers;
     }
 
     fn push_ndjson_with<F: FnMut(DecodedSlice<'_>)>(&mut self, mut chunk: &[u8], on_item: &mut F) {
@@ -530,6 +556,32 @@ mod tests {
                 DecodedItem::Frame(br#"{"jsonrpc":"2.0","id":1}"#.to_vec()),
                 DecodedItem::Frame(br#"{"jsonrpc":"2.0","id":2}"#.to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn content_length_reports_truncated_body_and_header_at_eof() {
+        let mut dec = FrameDecoder::new(Framing::ContentLength, 1024, false);
+        let mut out = Vec::new();
+        dec.push(b"Content-Length: 50\r\n\r\n{\"a\":1", &mut out);
+        dec.finish(&mut out);
+        assert_eq!(
+            out,
+            vec![DecodedItem::Skipped {
+                reason: SkipReason::NonJson,
+                preview: br#"{"a":1"#.to_vec(),
+            }]
+        );
+
+        out.clear();
+        dec.push(b"Content-Length: 50\r\n", &mut out);
+        dec.finish(&mut out);
+        assert_eq!(
+            out,
+            vec![DecodedItem::Skipped {
+                reason: SkipReason::InvalidHeader,
+                preview: b"Content-Length: 50".to_vec(),
+            }]
         );
     }
 }

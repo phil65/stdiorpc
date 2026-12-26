@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import gc
 import json
@@ -449,3 +450,208 @@ async def test_wait_returns_when_child_exits_while_grandchild_holds_stdout() -> 
         assert ch.returncode == 3
     finally:
         await ch.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw fd / socket API")
+async def test_nonblocking_socket_read_and_write_handle_eagain() -> None:
+    """Issues #8 and #19: non-blocking sockets must not treat EAGAIN as EOF or fatal write error."""
+    import socket
+
+    a, b = socket.socketpair()
+    try:
+        a.setblocking(False)
+        ch = StdioChannel.from_fds(a.fileno(), a.fileno())
+        a.close()
+
+        # Non-blocking read while peer hasn't written yet must wait, not return None (EOF).
+        recv_task = asyncio.create_task(ch.recv())
+        await asyncio.sleep(0.05)
+        assert not recv_task.done()
+
+        b.sendall(b'{"hi":1}\n')
+        assert await asyncio.wait_for(recv_task, timeout=2.0) == b'{"hi":1}'
+
+        # Non-blocking write overflowing the socket buffer must wait for writability, not fail.
+        payload = json.dumps(["x" * 20_000]).encode()
+        count = 100
+        for _ in range(count):
+            ch.send_nowait(payload)
+
+        expected_bytes = count * (len(payload) + 1)
+
+        def drain_peer() -> int:
+            b.settimeout(5.0)
+            total = 0
+            while total < expected_bytes:
+                chunk = b.recv(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+            return total
+
+        read_task = asyncio.create_task(asyncio.to_thread(drain_peer))
+        await asyncio.wait_for(ch.flush(timeout=5.0), timeout=5.0)
+        assert await read_task == expected_bytes
+        assert ch.is_writable
+
+        await ch.close()
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw fd / socket API")
+@pytest.mark.parametrize("how", ["close", "end_input"])
+async def test_socket_peer_sees_eof_on_close_and_end_input(how: str) -> None:
+    """Issue #8: closing or half-closing a socket channel must deliver EOF to the peer."""
+    import socket
+
+    a, b = socket.socketpair()
+    try:
+        ch = StdioChannel.from_fds(a.fileno(), a.fileno())
+        a.close()
+        ch.send_nowait(b'{"bye":1}')
+        await ch.flush()
+        if how == "close":
+            await ch.close()
+        else:
+            ch.end_input()
+
+        def read_all() -> bytes:
+            b.settimeout(2.0)
+            chunks: list[bytes] = []
+            while chunk := b.recv(4096):
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        assert await asyncio.to_thread(read_all) == b'{"bye":1}\n'
+        await ch.close()
+    finally:
+        a.close()
+        b.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix stdio / pipe backpressure")
+async def test_stdio_reader_respects_incoming_buffer_limits() -> None:
+    """Issue #8: stdio() blocking reader must apply max_incoming_frames / max_incoming_bytes."""
+    import subprocess
+
+    server_code = (
+        "import asyncio, sys\n"
+        "from stdiorpc import StdioChannel\n"
+        "async def main():\n"
+        "    ch = StdioChannel.stdio(max_incoming_frames=16, max_incoming_bytes=65536)\n"
+        "    assert await ch.recv() is not None\n"
+        "    await asyncio.sleep(0.4)\n"
+        "    print(ch.stats.bytes_in, file=sys.stderr, flush=True)\n"
+        "    await ch.close()\n"
+        "asyncio.run(main())\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", server_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stdin = proc.stdin
+    stderr = proc.stderr
+    assert stdin is not None
+    assert stderr is not None
+    line = b'{"x":"' + b"a" * 990 + b'"}\n'
+
+    def feed() -> None:
+        try:
+            for _ in range(500):
+                stdin.write(line * 100)  # ~50 MB total if unbounded
+                stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                stdin.close()
+
+    await asyncio.to_thread(feed)
+    stderr_out = (await asyncio.to_thread(stderr.read)).decode().strip()
+    await asyncio.to_thread(proc.wait)
+    assert proc.returncode == 0
+    bytes_in = int(stderr_out)
+    assert bytes_in < 2 * 1024 * 1024
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+async def test_from_fds_close_aborts_stalled_writer() -> None:
+    """Issue #24: close() after flush_timeout must abort the writer and close the write fd."""
+    r, w = os.pipe()
+    r2, w2 = os.pipe()
+    try:
+        ch = StdioChannel.from_fds(r2, w)
+        os.close(w)
+        os.close(r2)
+        os.close(w2)
+        w = r2 = w2 = -1
+
+        payload = json.dumps(["x" * 4000]).encode()
+        for _ in range(1000):
+            ch.send_nowait(payload)
+        await ch.close(flush_timeout=0.1)
+
+        def read_all() -> int:
+            total = 0
+            while data := os.read(r, 65536):
+                total += len(data)
+            return total
+
+        got = await asyncio.wait_for(asyncio.to_thread(read_all), timeout=3.0)
+        # Only what was already pushed into the kernel pipe buffer before abort arrives.
+        assert got < 500_000
+    finally:
+        for fd in (r, w, r2, w2):
+            if fd >= 0:
+                os.close(fd)
+
+
+async def test_wire_recorder_flushes_live_frames_before_close(tmp_path: Path) -> None:
+    """Issue #24: recorded frames must be flushed to disk while the channel is still open."""
+    tap = tmp_path / "live.jsonl"
+    echo = "import sys\nfor line in sys.stdin:\n sys.stdout.write(line); sys.stdout.flush()"
+    async with StdioChannel.spawn([sys.executable, "-u", "-c", echo], record_path=tap) as ch:
+        ch.send_nowait(b'{"a":1}')
+        assert await ch.recv() == b'{"a":1}'
+        # Before close() or explicit flush(), both out and in frames must already be on disk.
+        records = [json.loads(line) for line in tap.read_text().splitlines()]
+        assert [r["dir"] for r in records] == ["out", "in"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
+@pytest.mark.parametrize(
+    ("data", "expected_reason", "expected_preview"),
+    [
+        (b'Content-Length: 50\r\n\r\n{"a":1', "non_json", b'{"a":1'),
+        (b"Content-Length: 50\r\n", "invalid_header", b"Content-Length: 50"),
+    ],
+)
+async def test_content_length_truncated_eof_is_reported(
+    data: bytes, expected_reason: str, expected_preview: bytes
+) -> None:
+    """Issue #24: cut-off Content-Length frames at EOF must be reported via on_skipped."""
+    r, w = os.pipe()
+    r2, w2 = os.pipe()
+    skipped: list[tuple[str, bytes]] = []
+    try:
+        ch = StdioChannel.from_fds(
+            r, w2, framing=Framing.CONTENT_LENGTH, on_skipped=lambda *a: skipped.append(a)
+        )
+        os.close(r)
+        os.close(r2)
+        os.close(w2)
+        r = r2 = w2 = -1
+        os.write(w, data)
+        os.close(w)
+        w = -1
+        assert await ch.recv() is None
+        await ch.close()
+        assert skipped == [(expected_reason, expected_preview)]
+    finally:
+        for fd in (r, w, r2, w2):
+            if fd >= 0:
+                os.close(fd)
