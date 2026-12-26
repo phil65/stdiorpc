@@ -860,3 +860,40 @@ async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@unix_only
+async def test_rpc_handler_inherits_context_vars_and_resets_nested_request_id() -> None:
+    """Issue #25: handlers see opening ContextVars, but nested channels clear current_request_id."""
+    from contextvars import ContextVar
+
+    user_var: ContextVar[str] = ContextVar("rpc_user", default="<default>")
+    nested_seen: list[tuple[str, int | str | None]] = []
+
+    async def inner_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        nested_seen.append((user_var.get(), current_request_id.get()))
+        return b'"inner"'
+
+    async def outer_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        assert user_var.get() == "alice"
+        assert current_request_id.get() == 1
+        # Opening a second channel inside a handler must inherit `user_var` but NOT `request_id`.
+        ic, isrv = _pipe_pair(right_kwargs={"handler": inner_handler})
+        async with ic, isrv:
+            ic.notify("ping")
+            await asyncio.sleep(0.05)
+            assert await ic.request("check") == b'"inner"'
+        return f'"{user_var.get()}"'.encode()
+
+    tok = user_var.set("alice")
+    try:
+        client, server = _pipe_pair(right_kwargs={"handler": outer_handler})
+    finally:
+        user_var.reset(tok)
+
+    async with client, server:
+        res = await client.request("outer")
+        assert res == b'"alice"'
+    # Notification on inner channel saw None for current_request_id (not outer's id 1).
+    assert nested_seen[0] == ("alice", None)
+    assert nested_seen[1] == ("alice", 1)
