@@ -803,6 +803,7 @@ impl StdioChannelCore {
                             }
 
                             let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
+                            incoming_lc.set_child_ended();
                             exit_code = status.and_then(exit_status_code);
                             finish_exit(exit_code, &returncode_lc, &exit_tx);
                             if let Some(sh) = stderr_handle.take() {
@@ -892,6 +893,7 @@ impl StdioChannelCore {
                                             stop_writer(wh, flush_timeout, &outgoing_lc).await;
                                         }
                                         let status = shutdown_child(&mut managed, graceful_timeout, terminate_timeout).await;
+                                        incoming_lc.set_child_ended();
                                         exit_code = status.and_then(exit_status_code);
                                         if let Some(sh) = stderr_handle.take() {
                                             let _ = tokio::time::timeout(Duration::from_millis(250), sh).await;

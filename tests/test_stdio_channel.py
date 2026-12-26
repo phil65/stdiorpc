@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -859,6 +860,38 @@ sys.exit(asyncio.run(main()))
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
     )
     assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Needs a pipe that holds all lines")
+@pytest.mark.parametrize("stdout_closed", [False, True])
+async def test_close_reports_all_stderr_lines_to_a_slow_callback(stdout_closed: bool) -> None:
+    """What is left in the pipe after the exit is more than `max_incoming_frames`."""
+    script = """
+import os, sys
+if sys.argv[1] == "True":
+    os.close(1)
+else:
+    print("{}", flush=True)
+sys.stdin.read()
+sys.stderr.write("".join(f"{i:030}\\n" for i in range(500)))
+"""
+    lines: list[str] = []
+
+    def on_stderr(line: str) -> None:
+        if not lines:
+            time.sleep(0.4)
+        lines.append(line)
+
+    channel = StdioChannel.spawn(
+        [sys.executable, "-c", script, str(stdout_closed)],
+        on_stderr=on_stderr,
+        max_incoming_frames=100,
+    )
+    assert await asyncio.wait_for(channel.recv(), timeout=10.0) == (
+        None if stdout_closed else b"{}"
+    )
+    await channel.close()
+    assert lines == [f"{i:030}" for i in range(500)]
 
 
 async def test_stdio_callbacks_inherit_opening_context_vars() -> None:
