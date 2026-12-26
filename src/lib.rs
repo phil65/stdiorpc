@@ -22,6 +22,8 @@ const FRAMING_CONTENT_LENGTH: u8 = 1;
 const EV_STDERR: u8 = 1;
 const EV_SKIPPED: u8 = 2;
 const EV_EOF: u8 = 3;
+const EV_PROCESS_EXITED: u8 = 4;
+const EV_WRITE_FAILED: u8 = 5;
 
 const RPC_NOTIFICATION: u8 = 10;
 const RPC_REQUEST: u8 = 11;
@@ -166,12 +168,38 @@ fn control_to_py(py: Python<'_>, ev: ControlEvent) -> PyResult<Py<PyAny>> {
             )?;
             Ok(tup.into_any().unbind())
         }
+        ControlEvent::WriteFailed { request_ids, error } => {
+            let ids = PyList::new(py, request_ids.iter().map(|id| rpc_id_to_py(py, id)))?;
+            let tup = PyTuple::new(
+                py,
+                [
+                    EV_WRITE_FAILED.into_pyobject(py)?.into_any().unbind(),
+                    ids.into_any().unbind(),
+                    PyString::new(py, &error).into_any().unbind(),
+                ],
+            )?;
+            Ok(tup.into_any().unbind())
+        }
     }
 }
 
 fn event_to_py(py: Python<'_>, ev: ChannelEvent) -> PyResult<Py<PyAny>> {
     match ev {
         ChannelEvent::Frame(bytes) => Ok(PyBytes::new(py, &bytes).into_any().unbind()),
+        ChannelEvent::ProcessExited { returncode } => {
+            let code_obj = match returncode {
+                Some(c) => c.into_pyobject(py)?.into_any().unbind(),
+                None => py.None(),
+            };
+            let tup = PyTuple::new(
+                py,
+                [
+                    EV_PROCESS_EXITED.into_pyobject(py)?.into_any().unbind(),
+                    code_obj,
+                ],
+            )?;
+            Ok(tup.into_any().unbind())
+        }
         ChannelEvent::Eof { returncode } => {
             let code_obj = match returncode {
                 Some(c) => c.into_pyobject(py)?.into_any().unbind(),
@@ -703,6 +731,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EV_STDERR", EV_STDERR)?;
     m.add("EV_SKIPPED", EV_SKIPPED)?;
     m.add("EV_EOF", EV_EOF)?;
+    m.add("EV_PROCESS_EXITED", EV_PROCESS_EXITED)?;
+    m.add("EV_WRITE_FAILED", EV_WRITE_FAILED)?;
     m.add("RPC_NOTIFICATION", RPC_NOTIFICATION)?;
     m.add("RPC_REQUEST", RPC_REQUEST)?;
     m.add("RPC_INVALID_ID_REQUEST", RPC_INVALID_ID_REQUEST)?;

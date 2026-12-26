@@ -94,12 +94,17 @@ pub enum ControlEvent {
         reason: SkipReason,
         preview: Vec<u8>,
     },
+    WriteFailed {
+        request_ids: Vec<RpcId>,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ChannelEvent {
     Frame(Vec<u8>),
     Rpc(RpcFrame),
+    ProcessExited { returncode: Option<i32> },
     Eof { returncode: Option<i32> },
 }
 
@@ -119,7 +124,7 @@ impl ChannelEvent {
                 RpcFrame::Invalid(b) => b.len(),
                 RpcFrame::InvalidMethodRequest { .. } | RpcFrame::Batch => 16,
             },
-            Self::Eof { .. } => 8,
+            Self::ProcessExited { .. } | Self::Eof { .. } => 8,
         }
     }
 }
@@ -164,7 +169,10 @@ impl std::fmt::Display for ChannelError {
 impl std::error::Error for ChannelError {}
 
 enum OutgoingItem {
-    Data(Vec<u8>),
+    Data {
+        bytes: Vec<u8>,
+        request_id: Option<RpcId>,
+    },
     Flush(oneshot::Sender<Result<(), String>>),
 }
 
@@ -191,7 +199,7 @@ impl OutgoingQueue {
         }
     }
 
-    fn push_data(&self, bytes: Vec<u8>) -> Result<(), ChannelError> {
+    fn push_data(&self, bytes: Vec<u8>, request_id: Option<RpcId>) -> Result<(), ChannelError> {
         let mut st = self.state.lock().unwrap();
         if let Some(err) = &st.error {
             return Err(ChannelError::Closed(err.clone()));
@@ -199,7 +207,7 @@ impl OutgoingQueue {
         if st.closed {
             return Err(ChannelError::Closed("Channel closed".into()));
         }
-        st.queue.push_back(OutgoingItem::Data(bytes));
+        st.queue.push_back(OutgoingItem::Data { bytes, request_id });
         drop(st);
         self.notify.notify_one();
         Ok(())
@@ -237,19 +245,30 @@ impl OutgoingQueue {
         st.closed || st.error.is_some()
     }
 
-    fn fail_all(&self, msg: String) {
+    fn fail_all(&self, msg: String) -> Vec<RpcId> {
+        let mut failed_ids = Vec::new();
         let mut st = self.state.lock().unwrap();
         if st.error.is_none() {
             st.error = Some(msg.clone());
         }
         st.closed = true;
         while let Some(item) = st.queue.pop_front() {
-            if let OutgoingItem::Flush(tx) = item {
-                let _ = tx.send(Err(msg.clone()));
+            match item {
+                OutgoingItem::Flush(tx) => {
+                    let _ = tx.send(Err(msg.clone()));
+                }
+                OutgoingItem::Data {
+                    request_id: Some(id),
+                    ..
+                } => failed_ids.push(id),
+                OutgoingItem::Data {
+                    request_id: None, ..
+                } => {}
             }
         }
         drop(st);
         self.notify.notify_one();
+        failed_ids
     }
 }
 
@@ -530,6 +549,7 @@ impl StdioChannelCore {
             let writer_handle = tokio::spawn(run_writer(
                 stdin,
                 outgoing.clone(),
+                incoming.clone(),
                 stats.clone(),
                 rec_clone.clone(),
             ));
@@ -565,6 +585,9 @@ impl StdioChannelCore {
                 let mut writer_handle = Some(writer_handle);
                 let mut child_exited = false;
                 let mut exit_code: Option<i32> = None;
+                let mut exit_notice_sent = false;
+                let exit_grace = tokio::time::sleep(Duration::ZERO);
+                tokio::pin!(exit_grace);
 
                 let finish_exit = |code: Option<i32>,
                                    rc: &AtomicI32,
@@ -589,6 +612,18 @@ impl StdioChannelCore {
                             // its process group is stopped too (this also ends a stdout that a
                             // leftover grandchild kept open).
                             managed.start_sweep(DEFAULT_GROUP_GRACE);
+                            // Give the stdout reader a brief window to drain any final bytes
+                            // written before exit; if stdout is still held open (e.g. a daemon
+                            // or `kill_on_exit=False`), notify RPC channels that the peer exited.
+                            exit_grace.as_mut().reset(
+                                tokio::time::Instant::now() + Duration::from_millis(200),
+                            );
+                        }
+                        () = &mut exit_grace, if child_exited && !exit_notice_sent => {
+                            exit_notice_sent = true;
+                            incoming_lc.push_data([ChannelEvent::ProcessExited {
+                                returncode: exit_code,
+                            }]);
                         }
                         req = &mut close_rx => {
                             closed_lc.store(true, Ordering::Release);
@@ -819,6 +854,7 @@ impl StdioChannelCore {
                     Ok(sender) => tokio::spawn(run_writer(
                         sender,
                         outgoing.clone(),
+                        incoming.clone(),
                         stats.clone(),
                         rec_clone.clone(),
                     )),
@@ -832,6 +868,7 @@ impl StdioChannelCore {
                 tokio::spawn(run_writer(
                     file,
                     outgoing.clone(),
+                    incoming.clone(),
                     stats.clone(),
                     rec_clone.clone(),
                 ))
@@ -956,14 +993,22 @@ impl StdioChannelCore {
         self.outgoing.is_closed()
     }
 
-    pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
+    fn send_nowait_with_id(
+        &self,
+        payload: &[u8],
+        request_id: Option<RpcId>,
+    ) -> Result<(), ChannelError> {
         if let Some(rec) = &self.recorder {
             rec.record("out", payload);
         }
         let mut framed = Vec::with_capacity(payload.len() + 32);
         encode_frame_into(self.framing, payload, &mut framed);
         self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
-        self.outgoing.push_data(framed)
+        self.outgoing.push_data(framed, request_id)
+    }
+
+    pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
+        self.send_nowait_with_id(payload, None)
     }
 
     pub fn send_rpc_request(
@@ -973,7 +1018,7 @@ impl StdioChannelCore {
         params_json: Option<&[u8]>,
     ) -> Result<(), ChannelError> {
         let payload = encode_rpc_request(id, method, params_json);
-        self.send_nowait(&payload)
+        self.send_nowait_with_id(&payload, Some(id.clone()))
     }
 
     pub fn send_rpc_notification(
@@ -1183,22 +1228,28 @@ impl Drop for StdioChannelCore {
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
     outgoing: Arc<OutgoingQueue>,
+    incoming: Arc<IncomingQueue>,
     stats: Arc<AtomicStats>,
     recorder: Option<Arc<WireRecorder>>,
 ) {
     let mut batch_buf = Vec::with_capacity(64 * 1024);
+    let mut batch_req_ids: Vec<RpcId> = Vec::new();
     let mut flushes: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
 
     loop {
         batch_buf.clear();
+        batch_req_ids.clear();
         flushes.clear();
 
         let should_exit = {
             let mut st = outgoing.state.lock().unwrap();
             while let Some(item) = st.queue.pop_front() {
                 match item {
-                    OutgoingItem::Data(bytes) => {
+                    OutgoingItem::Data { bytes, request_id } => {
                         batch_buf.extend_from_slice(&bytes);
+                        if let Some(id) = request_id {
+                            batch_req_ids.push(id);
+                        }
                         if batch_buf.len() >= WRITE_BATCH_TARGET {
                             break;
                         }
@@ -1220,7 +1271,14 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 for tx in flushes.drain(..) {
                     let _ = tx.send(Err(msg.clone()));
                 }
-                outgoing.fail_all(msg);
+                let mut failed_ids = std::mem::take(&mut batch_req_ids);
+                failed_ids.extend(outgoing.fail_all(msg.clone()));
+                if !failed_ids.is_empty() {
+                    incoming.push_control([ControlEvent::WriteFailed {
+                        request_ids: failed_ids,
+                        error: msg,
+                    }]);
+                }
                 return;
             }
             stats
@@ -1235,7 +1293,13 @@ async fn run_writer<W: AsyncWrite + Unpin>(
                 for tx in flushes.drain(..) {
                     let _ = tx.send(Err(msg.clone()));
                 }
-                outgoing.fail_all(msg);
+                let failed_ids = outgoing.fail_all(msg.clone());
+                if !failed_ids.is_empty() {
+                    incoming.push_control([ControlEvent::WriteFailed {
+                        request_ids: failed_ids,
+                        error: msg,
+                    }]);
+                }
                 return;
             }
             if let Some(rec) = &recorder {

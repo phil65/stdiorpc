@@ -3,8 +3,10 @@ from typing import Any, final
 
 __all__ = [
     "EV_EOF",
+    "EV_PROCESS_EXITED",
     "EV_SKIPPED",
     "EV_STDERR",
+    "EV_WRITE_FAILED",
     "FRAMING_CONTENT_LENGTH",
     "FRAMING_NDJSON",
     "RPC_BATCH",
@@ -26,6 +28,8 @@ FRAMING_CONTENT_LENGTH: int
 EV_STDERR: int
 EV_SKIPPED: int
 EV_EOF: int
+EV_PROCESS_EXITED: int
+EV_WRITE_FAILED: int
 
 RPC_NOTIFICATION: int
 RPC_REQUEST: int
