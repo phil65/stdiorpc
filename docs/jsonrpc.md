@@ -55,7 +55,8 @@ async with JsonRpcChannel.spawn([sys.executable, "server.py"]) as rpc:
     print(await rpc.request("add", "[2, 3]"))  # b'5'
 ```
 
-- `serve()` returns when the peer has closed its output and the handlers that still ran are done.
+- `serve()` returns when the peer has closed its output, the handlers that still ran are done and the
+  peer has read enough for all answers to be written.
   With `wait_closed()` instead, leaving the block cancels them. A handler that may never end needs
   a time limit, such as `asyncio.timeout()`.
 - The handler may be a plain or an async function. Async handlers run concurrently.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -305,6 +306,30 @@ async def test_serve_finishes_the_open_requests() -> None:
         await _bounded(serving)
         await channel.close()
         assert [(await peer.read())["result"] for _ in range(2)] == ["first", "last"]
+
+
+async def test_serve_waits_until_the_last_answer_is_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`close()` gives up after a while if the peer is slow."""
+    result = "x" * 500_000  # more than fits into the pipe
+    handled = asyncio.Event()
+
+    async def handle(_msg: RpcRequest | RpcNotification) -> str:
+        await channel.wait_closed()
+        handled.set()
+        return json.dumps(result)
+
+    async with _open(handler=handle) as (channel, peer):
+        monkeypatch.setattr(channel, "flush", functools.partial(channel.flush, timeout=0.01))
+        serving = asyncio.create_task(channel.serve())
+        peer.write({"id": 1, "method": "m"})
+        peer.stop_writing()
+        await _bounded(handled.wait())
+        await asyncio.sleep(0.05)
+        assert not serving.done()
+        assert (await peer.read())["result"] == result
+        await _bounded(serving)
 
 
 async def test_serve_ends_when_nobody_reads_the_answers() -> None:
