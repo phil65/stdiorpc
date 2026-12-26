@@ -51,7 +51,7 @@ pub enum DecodedSlice<'a> {
 enum ClState {
     Headers,
     Body { expected: usize },
-    DiscardBody { remaining: usize },
+    DiscardBody { remaining: usize, emitted: bool },
 }
 
 /// Incremental, linear-time frame decoder supporting both NDJSON and LSP Content-Length framing.
@@ -72,6 +72,8 @@ pub struct FrameDecoder {
     discarding_line: bool,
     /// Content-Length parser state.
     cl_state: ClState,
+    /// Preview prefix captured from the start of an oversized Content-Length body.
+    discard_preview: Vec<u8>,
 }
 
 impl FrameDecoder {
@@ -94,6 +96,7 @@ impl FrameDecoder {
             cl_pos: 0,
             discarding_line: false,
             cl_state: ClState::Headers,
+            discard_preview: Vec::new(),
         }
     }
 
@@ -138,10 +141,20 @@ impl FrameDecoder {
                     on_item(DecodedSlice::Frame(trimmed));
                 }
             }
+        } else if self.framing == Framing::ContentLength
+            && matches!(self.cl_state, ClState::DiscardBody { emitted: false, .. })
+        {
+            let preview = std::mem::take(&mut self.discard_preview);
+            on_item(DecodedSlice::Skipped {
+                reason: SkipReason::Oversized,
+                preview,
+            });
         }
         self.buf.clear();
         self.cl_pos = 0;
         self.discarding_line = false;
+        self.cl_state = ClState::Headers;
+        self.discard_preview.clear();
     }
 
     fn push_ndjson_with<F: FnMut(DecodedSlice<'_>)>(&mut self, mut chunk: &[u8], on_item: &mut F) {
@@ -160,11 +173,7 @@ impl FrameDecoder {
                 let piece = &chunk[..nl];
                 let total_len = self.buf.len() + piece.len();
                 if total_len > self.max_frame_bytes {
-                    let preview = preview_bytes(if !self.buf.is_empty() {
-                        &self.buf
-                    } else {
-                        piece
-                    });
+                    let preview = preview_concat(&self.buf, piece);
                     self.buf.clear();
                     on_item(DecodedSlice::Skipped {
                         reason: SkipReason::Oversized,
@@ -192,11 +201,7 @@ impl FrameDecoder {
                 chunk = &chunk[nl + 1..];
             } else {
                 if self.buf.len() + chunk.len() > self.max_frame_bytes {
-                    let preview = preview_bytes(if !self.buf.is_empty() {
-                        &self.buf
-                    } else {
-                        chunk
-                    });
+                    let preview = preview_concat(&self.buf, chunk);
                     self.buf.clear();
                     self.discarding_line = true;
                     on_item(DecodedSlice::Skipped {
@@ -272,7 +277,7 @@ impl FrameDecoder {
 
                     let header_slice = &avail[..sep_idx];
                     let parsed = parse_content_length(header_slice);
-                    let preview = if parsed.is_none_or(|l| l > self.max_frame_bytes) {
+                    let invalid_preview = if parsed.is_none() {
                         preview_bytes(header_slice)
                     } else {
                         Vec::new()
@@ -284,16 +289,16 @@ impl FrameDecoder {
                             self.cl_state = ClState::Body { expected: len };
                         }
                         Some(len) => {
-                            on_item(DecodedSlice::Skipped {
-                                reason: SkipReason::Oversized,
-                                preview,
-                            });
-                            self.cl_state = ClState::DiscardBody { remaining: len };
+                            self.discard_preview.clear();
+                            self.cl_state = ClState::DiscardBody {
+                                remaining: len,
+                                emitted: false,
+                            };
                         }
                         None => {
                             on_item(DecodedSlice::Skipped {
                                 reason: SkipReason::InvalidHeader,
-                                preview,
+                                preview: invalid_preview,
                             });
                         }
                     }
@@ -314,13 +319,30 @@ impl FrameDecoder {
                     self.cl_pos += expected;
                     self.cl_state = ClState::Headers;
                 }
-                ClState::DiscardBody { remaining } => {
+                ClState::DiscardBody { remaining, emitted } => {
+                    let mut emitted = emitted;
+                    if !emitted && !avail.is_empty() {
+                        let need = PREVIEW_LIMIT
+                            .saturating_sub(self.discard_preview.len())
+                            .min(remaining)
+                            .min(avail.len());
+                        self.discard_preview.extend_from_slice(&avail[..need]);
+                        if self.discard_preview.len() >= PREVIEW_LIMIT || avail.len() >= remaining {
+                            let preview = std::mem::take(&mut self.discard_preview);
+                            on_item(DecodedSlice::Skipped {
+                                reason: SkipReason::Oversized,
+                                preview,
+                            });
+                            emitted = true;
+                        }
+                    }
                     if avail.len() < remaining {
                         let skip = avail.len();
                         self.buf.clear();
                         self.cl_pos = 0;
                         self.cl_state = ClState::DiscardBody {
                             remaining: remaining - skip,
+                            emitted,
                         };
                         break;
                     }
@@ -388,6 +410,15 @@ fn trim_ascii_ws(mut slice: &[u8]) -> &[u8] {
 fn preview_bytes(slice: &[u8]) -> Vec<u8> {
     let end = slice.len().min(PREVIEW_LIMIT);
     slice[..end].to_vec()
+}
+
+fn preview_concat(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let take_first = first.len().min(PREVIEW_LIMIT);
+    let take_second = second.len().min(PREVIEW_LIMIT - take_first);
+    let mut out = Vec::with_capacity(take_first + take_second);
+    out.extend_from_slice(&first[..take_first]);
+    out.extend_from_slice(&second[..take_second]);
+    out
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -531,5 +562,31 @@ mod tests {
                 DecodedItem::Frame(br#"{"jsonrpc":"2.0","id":2}"#.to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn content_length_oversized_preview_contains_body_prefix() {
+        let mut dec = FrameDecoder::new(Framing::ContentLength, 64, false);
+        let mut out = Vec::new();
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":42,"result":"{}"}}"#,
+            "x".repeat(200)
+        );
+        let mut wire = Vec::new();
+        encode_frame_into(Framing::ContentLength, body.as_bytes(), &mut wire);
+        encode_frame_into(Framing::ContentLength, br#"{"ok":true}"#, &mut wire);
+
+        for chunk in wire.chunks(7) {
+            dec.push(chunk, &mut out);
+        }
+        assert_eq!(out.len(), 2);
+        match &out[0] {
+            DecodedItem::Skipped { reason, preview } => {
+                assert_eq!(*reason, SkipReason::Oversized);
+                assert!(preview.starts_with(br#"{"jsonrpc":"2.0","id":42,"result":"#));
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        assert_eq!(out[1], DecodedItem::Frame(br#"{"ok":true}"#.to_vec()));
     }
 }
