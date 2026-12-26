@@ -98,6 +98,10 @@ _INTEGER = re.compile(rb"(-?\d+)(?:\.0+)?")
 
 _PREVIEW_LIMIT = 256  # bytes, like the previews from Rust
 
+# How long a request that couldn't be written waits for the end of the process to explain it. Rust
+# reports the end within 0.6 s of the exit.
+WRITE_ERROR_DELAY = 1.0
+
 
 def _reset_rpc_context() -> None:
     current_request_id.set(None)
@@ -209,6 +213,7 @@ class JsonRpcChannel:
         self._eof = False
         self._process_exited = False
         self._closed = False
+        self._input_ended = False
         self._close_done: asyncio.Future[int | None] = loop.create_future()
         self._close_timeouts_ms = (0, 0, 0)
         self._stopping_handlers: set[asyncio.Task[Any]] = set()  # `close()` waits for these
@@ -499,7 +504,7 @@ class JsonRpcChannel:
             return
 
         if tag == EV_WRITE_FAILED:
-            self._fail_write_requests(item[1], item[2])
+            self._on_write_failed(item[1], item[2])
             return
 
         if tag == EV_PROCESS_EXITED:
@@ -553,8 +558,19 @@ class JsonRpcChannel:
         else:
             fut.set_result(result if result is not None else b"null")
 
+    def _on_write_failed(self, request_ids: list[Any], error: str) -> None:
+        """Fail requests that were not sent, or not completely.
+
+        Writing to a process that has just failed ends before its exit code and stderr are known.
+        They say more than "Broken pipe", so its end gets the chance to fail the requests first.
+        """
+        if self.pid is None or self._closed:
+            self._fail_write_requests(request_ids, error)
+        else:
+            self._loop.call_later(WRITE_ERROR_DELAY, self._fail_write_requests, request_ids, error)
+
     def _fail_write_requests(self, request_ids: list[Any], error: str) -> None:
-        exc = ChannelClosedError(error)
+        exc = self._lost_peer_error(error)
         for req_id in request_ids:
             if not isinstance(req_id, int) or isinstance(req_id, bool):
                 continue
@@ -566,21 +582,22 @@ class JsonRpcChannel:
     def _fail_pending_requests(self) -> None:
         if not self._pending_requests:
             return
-        code = self.returncode
-        tail = self.stderr_tail
-        if code is not None and code != 0:
-            exc: ChannelClosedError = ProcessExitError(
-                "Peer exited while request was in flight",
-                returncode=code,
-                stderr_tail=tail,
-            )
-        else:
-            exc = ChannelClosedError("Connection closed: peer sent EOF")
+        exc = self._lost_peer_error("Connection closed: peer sent EOF")
         for fut in list(self._pending_requests.values()):
             if not fut.done():
                 fut.set_exception(exc)
         self._pending_requests.clear()
         self._on_answered.clear()
+
+    def _lost_peer_error(self, reason: str) -> ChannelClosedError:
+        """The error for requests in flight: `reason`, unless the process failed."""
+        if code := self.returncode:
+            return ProcessExitError(
+                "Peer exited while request was in flight",
+                returncode=code,
+                stderr_tail=self.stderr_tail,
+            )
+        return ChannelClosedError(reason)
 
     def _handle_cancel_notification(self, params: bytes | None) -> None:
         if not params:
@@ -797,6 +814,7 @@ class JsonRpcChannel:
 
     def end_input(self) -> None:
         """Half-close stdin (flush queued frames & send EOF) while keeping stdout active."""
+        self._input_ended = True
         self._native.close_stdin()
 
     async def request(
@@ -828,9 +846,11 @@ class JsonRpcChannel:
         try:
             self._native.send_rpc_request(req_id, method, params_bytes)
         except ConnectionError as exc:
-            self._pending_requests.pop(req_id, None)
-            self._on_answered.pop(req_id, None)
-            raise ChannelClosedError(str(exc)) from exc
+            if self._input_ended or self.pid is None:
+                self._pending_requests.pop(req_id, None)
+                self._on_answered.pop(req_id, None)
+                raise ChannelClosedError(str(exc)) from exc
+            self._on_write_failed([req_id], str(exc))
         except BaseException:
             self._pending_requests.pop(req_id, None)
             self._on_answered.pop(req_id, None)

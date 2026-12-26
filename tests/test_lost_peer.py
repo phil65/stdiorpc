@@ -108,6 +108,32 @@ print('{"id":1,"result":true}', flush=True)
         assert await asyncio.wait_for(channel.request("m"), timeout=TIMEOUT) == b"true"
 
 
+async def test_failed_write_waits_for_the_exit_code() -> None:
+    """The input of a failing process can be gone before its exit code is known."""
+    script = """exec <&-; echo '{"method":"ready"}'; echo 'bad option' >&2; sleep 0.2; exit 2"""
+    async with JsonRpcChannel.spawn(["sh", "-c", script]) as channel:
+        await asyncio.wait_for(channel.incoming_batch(), timeout=TIMEOUT)
+        first = asyncio.create_task(channel.request("written, which fails"))
+        while channel.is_writable:
+            await asyncio.sleep(0.001)
+        second = asyncio.create_task(channel.request("not even written"))
+        for request in (first, second):
+            with pytest.raises(ProcessExitError) as exc_info:
+                await asyncio.wait_for(request, timeout=TIMEOUT)
+            assert exc_info.value.returncode == 2
+            assert exc_info.value.stderr_tail == ["bad option"]
+
+
+async def test_failed_write_to_a_running_process_ends_the_request() -> None:
+    script = """exec <&-; echo '{"method":"ready"}'; exec sleep 30"""
+    async with JsonRpcChannel.spawn(["sh", "-c", script]) as channel:
+        await asyncio.wait_for(channel.incoming_batch(), timeout=TIMEOUT)
+        for _ in range(2):
+            with pytest.raises(ChannelClosedError, match="Write failed"):
+                await asyncio.wait_for(channel.request("m"), timeout=TIMEOUT)
+        assert not channel.closed
+
+
 async def test_request_after_a_failed_process_has_its_exit_code() -> None:
     script = "import sys; sys.stdin.readline(); sys.exit(3)"
     async with JsonRpcChannel.spawn([sys.executable, "-c", script]) as channel:
