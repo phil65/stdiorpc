@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 from collections.abc import AsyncGenerator, Awaitable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from stdiorpc import (
@@ -189,6 +189,8 @@ class _Broken:
                 raise FileNotFoundError(self.not_utf8)
             case "message":
                 raise RpcError(7, self.not_utf8)
+            case "no message":
+                raise RpcError(7, cast(str, None))
             case "code":
                 raise RpcError(2**70, "too big")
             case data:
@@ -205,6 +207,7 @@ class _Broken:
         ("result", -32603, "Internal error: 'utf-8' codec can't encode character"),
         ("exception", -32603, r"Internal error: caf\udce9.txt"),
         ("message", 7, r"caf\udce9.txt"),
+        ("no message", 7, "None"),
         ("code", -32603, "Internal error"),
         *((data, 7, "with data") for data in ("dict", "text", "nan", "bytes", "int")),
     ],
@@ -224,6 +227,20 @@ async def test_answer_that_cannot_be_encoded(
         assert answer["error"]["code"] == code
         assert answer["error"]["message"].startswith(message)
         assert "data" not in answer["error"]
+
+
+async def test_error_data_that_python_cannot_parse() -> None:
+    data = "1" * 5000  # Python refuses to parse integers of this length
+
+    def handle(_msg: RpcRequest | RpcNotification) -> str:
+        raise RpcError(7, "with data", data.encode())
+
+    async with _open(handler=handle) as (_, peer):
+        peer.write({"id": 1, "method": "m"})
+        answer = await asyncio.wait_for(
+            asyncio.to_thread(os.read, peer.read_fd, 65536), timeout=TIMEOUT
+        )
+    assert f'"data":{data}' in answer.decode()
 
 
 NO_JSON = ["", "ok", '{"a": 1} x', "[NaN]", "{'a': 1}", b'"\xff"']
