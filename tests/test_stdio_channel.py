@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -775,7 +776,6 @@ print("done", flush=True)
 @pytest.mark.skipif(sys.platform == "win32", reason="os.fork() is Unix-only")
 def test_opening_channel_after_fork_raises_instead_of_hanging() -> None:
     """Issue #26: after fork(), the shared I/O thread is gone; opening a channel must fail fast."""
-    import subprocess
     import textwrap
 
     script = textwrap.dedent(
@@ -822,6 +822,39 @@ def test_opening_channel_after_fork_raises_instead_of_hanging() -> None:
         sys.exit(99)
         """
     )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stderr={proc.stderr}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="os.fork() is Unix-only")
+def test_wait_after_fork_is_no_timeout() -> None:
+    script = """
+import asyncio, os, sys, warnings
+from stdiorpc import JsonRpcChannel, StdioChannel
+
+warnings.simplefilter("ignore")
+command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+
+async def main():
+    async with StdioChannel.spawn(command) as stdio, JsonRpcChannel.spawn(command) as rpc:
+        pid = os.fork()
+        if pid == 0:
+            for channel in (stdio, rpc):
+                try:
+                    await channel.wait()
+                except RuntimeError:
+                    continue
+                except BaseException:
+                    pass
+                os._exit(2)
+            os._exit(0)
+        _, status = await asyncio.to_thread(os.waitpid, pid, 0)
+        return os.waitstatus_to_exitcode(status)
+
+sys.exit(asyncio.run(main()))
+"""
     proc = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
     )

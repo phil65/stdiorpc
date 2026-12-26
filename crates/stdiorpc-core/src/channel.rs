@@ -1344,19 +1344,13 @@ impl StdioChannelCore {
         &self,
         timeout: Option<Duration>,
         callback: Box<dyn FnOnce(Result<Option<i32>, String>) + Send>,
-    ) {
+    ) -> Result<(), ChannelError> {
         let mut rx = self.exit_rx.clone();
         if let Some(code) = *rx.borrow() {
             callback(Ok(code));
-            return;
+            return Ok(());
         }
-        let Ok(rt) = try_io_runtime() else {
-            callback(Err(
-                "stdiorpc cannot be used in a forked process after channels were opened in the parent"
-                    .into(),
-            ));
-            return;
-        };
+        let rt = try_io_runtime()?;
         rt.spawn(async move {
             let fut = async {
                 loop {
@@ -1377,6 +1371,7 @@ impl StdioChannelCore {
             };
             callback(res);
         });
+        Ok(())
     }
 
     /// Starts to close the channel, or joins a close that is already running (which keeps its

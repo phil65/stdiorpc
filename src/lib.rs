@@ -633,40 +633,43 @@ impl NativeChannel {
     }
 
     #[pyo3(signature = (timeout_ms, on_done))]
-    fn wait_async(&self, timeout_ms: Option<u64>, on_done: Bound<'_, PyAny>) {
+    fn wait_async(&self, timeout_ms: Option<u64>, on_done: Bound<'_, PyAny>) -> PyResult<()> {
         if EXITING.load(Ordering::Acquire) {
             // This blocks the event loop too, so never without a limit.
             let timeout = Duration::from_millis(timeout_ms.unwrap_or(5000));
             let answer = wait_for_io(on_done.py(), |cb| {
-                self.inner.wait_with_callback(Some(timeout), cb)
+                // On an error `cb` is dropped: no answer.
+                let _ = self.inner.wait_with_callback(Some(timeout), cb);
             });
             let _ = match answer {
                 Some(Err(msg)) => on_done.call1((None::<i32>, msg)),
                 Some(Ok(code)) => on_done.call1((code, None::<String>)),
                 None => on_done.call1((self.inner.returncode(), None::<String>)),
             };
-            return;
+            return Ok(());
         }
         let cb = on_done.unbind();
         let timeout = timeout_ms.map(Duration::from_millis);
-        self.inner.wait_with_callback(
-            timeout,
-            Box::new(move |res| {
-                attach_unless_exiting(|py| match res {
-                    Ok(code) => {
-                        let code_obj: Py<PyAny> = match code {
-                            Some(c) => c.into_pyobject(py).unwrap().into_any().unbind(),
-                            None => py.None(),
-                        };
-                        let _ = cb.call1(py, (code_obj, py.None()));
-                    }
-                    Err(msg) => {
-                        let err_obj = PyString::new(py, &msg).into_any().unbind();
-                        let _ = cb.call1(py, (py.None(), err_obj));
-                    }
-                });
-            }),
-        );
+        self.inner
+            .wait_with_callback(
+                timeout,
+                Box::new(move |res| {
+                    attach_unless_exiting(|py| match res {
+                        Ok(code) => {
+                            let code_obj: Py<PyAny> = match code {
+                                Some(c) => c.into_pyobject(py).unwrap().into_any().unbind(),
+                                None => py.None(),
+                            };
+                            let _ = cb.call1(py, (code_obj, py.None()));
+                        }
+                        Err(msg) => {
+                            let err_obj = PyString::new(py, &msg).into_any().unbind();
+                            let _ = cb.call1(py, (py.None(), err_obj));
+                        }
+                    });
+                }),
+            )
+            .map_err(channel_err_to_py)
     }
 
     fn close_async(
