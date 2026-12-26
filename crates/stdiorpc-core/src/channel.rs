@@ -475,11 +475,9 @@ impl IncomingQueue {
 
     async fn wait_for_space(&self) {
         loop {
-            if self.is_discarding() {
-                return;
-            }
+            // Before the checks: it is woken by everything that happens from here on.
             let notified = self.space_notify.notified();
-            if self.has_space() {
+            if self.is_discarding() || self.has_space() {
                 return;
             }
             notified.await;
@@ -2187,5 +2185,37 @@ impl AsyncWrite for SocketAwareFileWriter {
 impl Drop for SocketAwareFileWriter {
     fn drop(&mut self) {
         self.shutdown_socket();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader with a thread of its own can look for space at the moment the channel closes.
+    /// Nobody takes out the skipped messages any more, so this is the last thing that wakes it.
+    /// The moment is short: a mistake here doesn't show in every run.
+    #[test]
+    fn closing_never_leaves_a_reader_waiting() {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            let queue = Arc::new(IncomingQueue::new(None, 16, 0));
+            queue.push_control((0..16).map(|_| ControlEvent::Skipped {
+                reason: SkipReason::NonJson,
+                preview: Vec::new(),
+            }));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let (reader_queue, reader_start) = (queue.clone(), start.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                reader_start.wait();
+                io_runtime().block_on(reader_queue.wait_for_space());
+                let _ = tx.send(());
+            });
+            start.wait();
+            queue.set_discard_data();
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the reader still waits");
+        }
     }
 }
