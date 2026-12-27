@@ -773,7 +773,8 @@ async def test_unencodable_handler_result_error_and_request_params() -> None:
         for method in ("surrogate_result", "surrogate_exc", "bad_data", "huge_code"):
             with pytest.raises(RpcError) as exc_info:
                 await asyncio.wait_for(client.request(method), timeout=2.0)
-            assert exc_info.value.code == -32603
+            # Only the data is left out
+            assert exc_info.value.code == (1 if method == "bad_data" else -32603)
 
         # Unencodable request params must raise without leaving a dangling pending future.
         with pytest.raises(UnicodeEncodeError):
@@ -860,3 +861,301 @@ async def test_cancel_pull_mode_late_timeout_and_lsp_format() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+
+
+@unix_only
+async def test_numeric_and_invalid_request_ids_are_answered() -> None:
+    """Issue #11: big ints, floats, and invalid ids must never be silently dropped."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        # Non-strict mode: big int, fractional, and float ids reach handler; bool id gets -32600.
+        srv = JsonRpcChannel.from_fds(b_r, b_w, handler=lambda m: b'"ok"', strict_request_ids=False)
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            os.write(
+                a_w,
+                b'{"jsonrpc":"2.0","id":1.5,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":2.0,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":true,"method":"ping"}\n',
+            )
+            await asyncio.sleep(0.08)
+            lines = [json.loads(line) for line in os.read(a_r, 8192).decode().strip().splitlines()]
+            assert len(lines) == 4
+            assert lines[0] == {"jsonrpc": "2.0", "id": 1.5, "result": "ok"}
+            assert lines[1] == {"jsonrpc": "2.0", "id": 2.0, "result": "ok"}
+            assert lines[2] == {"jsonrpc": "2.0", "id": 9223372036854775808, "result": "ok"}
+            assert lines[3]["id"] is None
+            assert lines[3]["error"]["code"] == -32600
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+    # Strict mode: arbitrary-size int accepted; floats and bools rejected with -32600.
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        srv = JsonRpcChannel.from_fds(b_r, b_w, handler=lambda m: b'"ok"', strict_request_ids=True)
+        os.close(b_r)
+        os.close(b_w)
+        b_r = b_w = -1
+        async with srv:
+            os.write(
+                a_w,
+                b'{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":1.5,"method":"ping"}\n'
+                b'{"jsonrpc":"2.0","id":2.0,"method":"ping"}\n',
+            )
+            await asyncio.sleep(0.08)
+            lines = [json.loads(line) for line in os.read(a_r, 8192).decode().strip().splitlines()]
+            assert len(lines) == 3
+            assert lines[0] == {"jsonrpc": "2.0", "id": 9223372036854775808, "result": "ok"}
+            assert lines[1]["error"]["code"] == -32600
+            assert lines[2]["error"]["code"] == -32600
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+@unix_only
+async def test_response_with_integral_float_id_matches_pending_request() -> None:
+    """Issue #11: a response echoing integer id 1 as 1.0 must resolve the pending request."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    try:
+        ch = JsonRpcChannel.from_fds(a_r, a_w)
+        os.close(a_r)
+        os.close(a_w)
+        a_r = a_w = -1
+        async with ch:
+            req = asyncio.create_task(ch.request("m"))
+            await asyncio.sleep(0.05)
+            os.write(b_w, b'{"jsonrpc":"2.0","id":1.0,"result":true}\n')
+            assert await asyncio.wait_for(req, timeout=2.0) == b"true"
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+@unix_only
+async def test_request_with_a_fractional_id_can_be_cancelled() -> None:
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+
+    async def handler(_msg: RpcRequest | RpcNotification) -> bytes:
+        await asyncio.sleep(60)
+        return b"1"
+
+    async with JsonRpcChannel.from_fds(b_r, b_w, handler=handler):
+        os.write(a_w, b'{"id":1.5,"method":"m"}\n')
+        os.write(a_w, b'{"method":"$/cancel_request","params":{"requestId":1.5}}\n')
+        raw = await asyncio.wait_for(asyncio.to_thread(os.read, a_r, 4096), timeout=5.0)
+        answer = json.loads(raw)
+        assert (answer["id"], answer["error"]["code"]) == (1.5, -32800)
+    for fd in (a_r, a_w, b_r, b_w):
+        os.close(fd)
+
+
+@pytest.mark.parametrize("framing", [Framing.NDJSON, Framing.CONTENT_LENGTH])
+async def test_skipped_oversized_or_invalid_utf8_response_fails_pending_request(
+    framing: Framing,
+) -> None:
+    """Issue #5: oversized or invalid-UTF-8 responses must fail the matching request, not hang."""
+    if framing == Framing.NDJSON:
+        server = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if 'id' not in m: continue\n"
+            "    if m['method'] == 'big': body = b'\"' + b'x' * 500 + b'\"'\n"
+            "    elif m['method'] == 'badutf8': body = b'\"\\xff\"'\n"
+            "    else: body = b'\"ok\"'\n"
+            "    out = b'{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":' % m['id'] + body + b'}\\n'\n"
+            "    sys.stdout.buffer.write(out); sys.stdout.buffer.flush()\n"
+        )
+    else:
+        server = (
+            "import json, sys\n"
+            "buf, out = sys.stdin.buffer, sys.stdout.buffer\n"
+            "while True:\n"
+            "    hdr = b''\n"
+            "    while not hdr.endswith(b'\\r\\n\\r\\n'):\n"
+            "        c = buf.read(1)\n"
+            "        if not c: sys.exit(0)\n"
+            "        hdr += c\n"
+            "    n = int(hdr.decode().split(':')[1].strip())\n"
+            "    m = json.loads(buf.read(n))\n"
+            "    if m['method'] == 'big': body = b'\"' + b'x' * 500 + b'\"'\n"
+            "    elif m['method'] == 'badutf8': body = b'\"\\xff\"'\n"
+            "    else: body = b'\"ok\"'\n"
+            "    msg = b'{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":' % m['id'] + body + b'}'\n"
+            "    out.write(f'Content-Length: {len(msg)}\\r\\n\\r\\n'.encode() + msg)\n"
+            "    out.flush()\n"
+        )
+
+    skipped: list[tuple[str, bytes]] = []
+    async with JsonRpcChannel.spawn(
+        [sys.executable, "-u", "-c", server],
+        framing=framing,
+        max_frame_bytes=256,
+        on_skipped=lambda r, p: skipped.append((r, p)),
+    ) as rpc:
+        assert await rpc.request("small") == b'"ok"'
+        with pytest.raises(RpcError) as big_err:
+            await asyncio.wait_for(rpc.request("big"), timeout=2.0)
+        assert "oversized" in big_err.value.message
+        assert "256" in big_err.value.message
+
+        with pytest.raises(RpcError) as utf8_err:
+            await asyncio.wait_for(rpc.request("badutf8"), timeout=2.0)
+        assert "invalid_utf8" in utf8_err.value.message
+
+        # Connection stays healthy after skipped responses.
+        assert await rpc.request("small") == b'"ok"'
+    assert [r for r, _ in skipped] == ["oversized", "invalid_utf8"]
+
+
+@unix_only
+async def test_unmatched_and_invalid_rpc_responses_are_reported_and_fail_requests() -> None:
+    """Issue #21: non-int response ids hit on_skipped('unknown_id'); invalid responses fail req."""
+    a_r, b_w = os.pipe()
+    b_r, a_w = os.pipe()
+    skipped: list[tuple[str, bytes]] = []
+    try:
+        ch = JsonRpcChannel.from_fds(
+            a_r, a_w, on_skipped=lambda reason, preview: skipped.append((reason, preview))
+        )
+        os.close(a_r)
+        os.close(a_w)
+        a_r = a_w = -1
+
+        async with ch:
+            # 1) Unmatchable responses (id: null error, string id) -> reported as unknown_id
+            os.write(
+                b_w,
+                b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n'
+                b'{"jsonrpc":"2.0","id":"1","result":1}\n',
+            )
+            await asyncio.sleep(0.05)
+            assert [r for r, _ in skipped] == ["unknown_id", "unknown_id"]
+
+            # 2) Invalid responses with known integer id (missing result / NaN) -> fail request
+            req_missing = asyncio.create_task(ch.request("missing"))
+            req_nan = asyncio.create_task(ch.request("nan"))
+            await asyncio.sleep(0.05)
+            os.write(
+                b_w,
+                b'{"jsonrpc":"2.0","id":1}\n'
+                b'{"jsonrpc":"2.0","id":2,"result":NaN}\n',
+            )
+            with pytest.raises(RpcError) as err1:
+                await asyncio.wait_for(req_missing, timeout=2.0)
+            assert err1.value.code == -32603
+            with pytest.raises(RpcError) as err2:
+                await asyncio.wait_for(req_nan, timeout=2.0)
+            assert err2.value.code == -32603
+            assert [r for r, _ in skipped] == [
+                "unknown_id",
+                "unknown_id",
+                "invalid_rpc",
+                "invalid_rpc",
+            ]
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)
+
+
+@unix_only
+@pytest.mark.parametrize(
+    ("script", "kill_on_exit"),
+    [
+        ("read l; setsid sleep 6 </dev/null & sleep 0.1; exit 3", True),
+        ("read l; sleep 6 & exit 3", False),
+    ],
+)
+async def test_pending_request_fails_when_child_exits_with_lingering_stdout(
+    script: str, kill_on_exit: bool
+) -> None:
+    """Issue #6: pending requests fail with ProcessExitError even if a descendant holds stdout."""
+    rpc = JsonRpcChannel.spawn(["sh", "-c", script], kill_on_exit=kill_on_exit)
+    try:
+        req = asyncio.create_task(rpc.request("initialize"))
+        assert await rpc.wait(timeout=5.0) == 3
+        with pytest.raises(ProcessExitError) as exc_info:
+            await asyncio.wait_for(req, timeout=2.0)
+        assert exc_info.value.returncode == 3
+        assert rpc.closed
+        with pytest.raises(ProcessExitError) as exc_info2:
+            await asyncio.wait_for(rpc.request("again"), timeout=1.0)
+        assert exc_info2.value.returncode == 3
+    finally:
+        await rpc.close(graceful_timeout=0.1, terminate_timeout=0.2)
+
+
+@unix_only
+async def test_request_fails_when_peer_closes_stdin_but_stays_alive() -> None:
+    """Issue #20: a request whose write fails with EPIPE must fail instead of hanging forever."""
+    child = (
+        "import json, os, sys, time\n"
+        "line = sys.stdin.readline()\n"
+        "msg = json.loads(line)\n"
+        "os.close(0)\n"
+        "time.sleep(0.3)\n"
+        "print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': 'first'}), flush=True)\n"
+        "time.sleep(5)\n"
+    )
+    rpc = JsonRpcChannel.spawn([sys.executable, "-u", "-c", child])
+    try:
+        # First request IS written and read by the child before it closes stdin.
+        first = asyncio.create_task(rpc.request("first"))
+        await asyncio.sleep(0.15)
+        # Second request hits broken pipe on write; it must fail promptly without failing `first`.
+        with pytest.raises(ChannelClosedError):
+            await asyncio.wait_for(rpc.request("second"), timeout=2.0)
+        assert await asyncio.wait_for(first, timeout=2.0) == b'"first"'
+    finally:
+        await rpc.close(graceful_timeout=0.1, terminate_timeout=0.5)
+
+
+@unix_only
+async def test_rpc_handler_inherits_context_vars_and_resets_nested_request_id() -> None:
+    """Issue #25: handlers see opening ContextVars, but nested channels clear current_request_id."""
+    from contextvars import ContextVar
+
+    user_var: ContextVar[str] = ContextVar("rpc_user", default="<default>")
+    nested_seen: list[tuple[str, int | str | None]] = []
+
+    async def inner_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        nested_seen.append((user_var.get(), current_request_id.get()))
+        return b'"inner"'
+
+    async def outer_handler(msg: RpcRequest | RpcNotification) -> bytes:
+        assert user_var.get() == "alice"
+        assert current_request_id.get() == 1
+        # Opening a second channel inside a handler must inherit `user_var` but NOT `request_id`.
+        ic, isrv = _pipe_pair(right_kwargs={"handler": inner_handler})
+        async with ic, isrv:
+            ic.notify("ping")
+            await asyncio.sleep(0.05)
+            assert await ic.request("check") == b'"inner"'
+        return f'"{user_var.get()}"'.encode()
+
+    tok = user_var.set("alice")
+    try:
+        client, server = _pipe_pair(right_kwargs={"handler": outer_handler})
+    finally:
+        user_var.reset(tok)
+
+    async with client, server:
+        res = await client.request("outer")
+        assert res == b'"alice"'
+    # Notification on inner channel saw None for current_request_id (not outer's id 1).
+    assert nested_seen[0] == ("alice", None)
+    assert nested_seen[1] == ("alice", 1)

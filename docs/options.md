@@ -10,7 +10,7 @@ This page applies to `StdioChannel` and `JsonRpcChannel`.
 | `max_frame_bytes` | 16 MiB | longer messages are skipped |
 | `skip_non_json` | `True` | skip lines that are not JSON, such as log output on stdout |
 | `on_skipped` | `None` | called with the reason and the first bytes of a skipped message |
-| `max_incoming_frames`, `max_incoming_bytes` | 4096, 64 MiB | how much is buffered before reading from the pipe pauses. A `JsonRpcChannel` takes messages out as they arrive, so it rarely gets there |
+| `max_incoming_frames`, `max_incoming_bytes` | 4096, 64 MiB | how much is buffered before reading from the pipe pauses. A `JsonRpcChannel` takes messages out as they arrive, so it rarely gets there. Lines for `on_stderr` and skipped messages have the same limits: a process that writes them faster than the callbacks handle them has to wait |
 | `record_path` | `None` | [record all messages](#recording) to a file |
 
 Only for `spawn()`:
@@ -27,8 +27,10 @@ Only for `spawn()`:
 | `reject_windows_batch` | `True` | refuse to start `.bat` and `.cmd` files on Windows, where arguments could be injected into `cmd.exe` |
 
 The skip reasons are `invalid_utf8`, `non_json`, `oversized`, `invalid_header` (Content-Length) and, in a
-`JsonRpcChannel`, `invalid_rpc`. A program that can't be started raises the usual `OSError`, such as
-`FileNotFoundError`.
+`JsonRpcChannel`, `invalid_rpc` and `unknown_id`: an answer whose id is not that of a request, such as `null`
+from a peer that could not read one. Without `on_skipped`, a `JsonRpcChannel` logs a warning for `unknown_id`,
+and for `oversized` and `invalid_utf8` unless a request of ours fails with it. A program that can't be started
+raises the usual `OSError`, such as `FileNotFoundError`.
 
 ## State
 

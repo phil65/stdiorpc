@@ -3,8 +3,10 @@ from typing import Any, final
 
 __all__ = [
     "EV_EOF",
+    "EV_PROCESS_EXITED",
     "EV_SKIPPED",
     "EV_STDERR",
+    "EV_WRITE_FAILED",
     "FRAMING_CONTENT_LENGTH",
     "FRAMING_NDJSON",
     "RPC_BATCH",
@@ -26,6 +28,8 @@ FRAMING_CONTENT_LENGTH: int
 EV_STDERR: int
 EV_SKIPPED: int
 EV_EOF: int
+EV_PROCESS_EXITED: int
+EV_WRITE_FAILED: int
 
 RPC_NOTIFICATION: int
 RPC_REQUEST: int
@@ -101,11 +105,13 @@ class NativeChannel:
         self, id: int | str, method: str, params: bytes | None = None
     ) -> None: ...
     def send_rpc_notification(self, method: str, params: bytes | None = None) -> None: ...
-    def send_rpc_response(self, id: int | str | None, result: bytes) -> None: ...
+    def send_rpc_response(self, id: int | float | str | None, result: bytes) -> None: ...
     def send_rpc_error(
-        self, id: int | str | None, code: int, message: str, data: bytes | None = None
+        self, id: int | float | str | None, code: int, message: str, data: bytes | None = None
     ) -> None: ...
-    def drain_control(self) -> list[tuple[Any, ...]]: ...
+    def drain_control(
+        self, max_items: int | None = None
+    ) -> tuple[list[tuple[Any, ...]], bool]: ...
     def drain_batch(self, max_items: int = 64) -> tuple[list[Any], bool]: ...
     def flush_async(
         self, timeout_ms: int, on_done: Callable[[str | None, bool], None]
