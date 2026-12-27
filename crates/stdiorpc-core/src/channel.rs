@@ -254,7 +254,12 @@ impl OutgoingQueue {
         }
     }
 
-    fn push_data(&self, bytes: Vec<u8>, request_id: Option<RpcId>) -> Result<(), ChannelError> {
+    fn push_data(
+        &self,
+        bytes: Vec<u8>,
+        request_id: Option<RpcId>,
+        on_accept: impl FnOnce(),
+    ) -> Result<(), ChannelError> {
         let mut st = self.state.lock().unwrap();
         if let Some(err) = &st.error {
             return Err(ChannelError::Closed(err.clone()));
@@ -262,6 +267,7 @@ impl OutgoingQueue {
         if st.closed {
             return Err(ChannelError::Closed("Channel closed".into()));
         }
+        on_accept();
         st.queue.push_back(OutgoingItem::Data { bytes, request_id });
         drop(st);
         self.notify.notify_one();
@@ -1238,13 +1244,14 @@ impl StdioChannelCore {
         payload: &[u8],
         request_id: Option<RpcId>,
     ) -> Result<(), ChannelError> {
-        if let Some(rec) = &self.recorder {
-            rec.record("out", payload);
-        }
         let mut framed = Vec::with_capacity(payload.len() + 32);
         encode_frame_into(self.framing, payload, &mut framed);
-        self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
-        self.outgoing.push_data(framed, request_id)
+        self.outgoing.push_data(framed, request_id, || {
+            if let Some(rec) = &self.recorder {
+                rec.record("out", payload);
+            }
+            self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
+        })
     }
 
     pub fn send_nowait(&self, payload: &[u8]) -> Result<(), ChannelError> {
@@ -2214,5 +2221,30 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5))
                 .expect("the reader still waits");
         }
+    }
+
+    #[test]
+    fn push_data_skips_on_accept_when_closed_or_failed() {
+        let queue = OutgoingQueue::new();
+        let mut accepted = 0usize;
+        queue
+            .push_data(b"{\"ok\":1}\n".to_vec(), None, || accepted += 1)
+            .expect("open queue accepts");
+        assert_eq!(accepted, 1);
+
+        queue.mark_closing();
+        assert!(matches!(
+            queue.push_data(b"{\"rejected\":1}\n".to_vec(), None, || accepted += 1),
+            Err(ChannelError::Closed(_))
+        ));
+        assert_eq!(accepted, 1);
+
+        let failed_queue = OutgoingQueue::new();
+        failed_queue.fail_all("Write failed".into());
+        assert!(matches!(
+            failed_queue.push_data(b"{\"rejected\":2}\n".to_vec(), None, || accepted += 1),
+            Err(ChannelError::Closed(_))
+        ));
+        assert_eq!(accepted, 1);
     }
 }

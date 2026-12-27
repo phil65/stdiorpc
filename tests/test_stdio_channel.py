@@ -688,6 +688,22 @@ async def test_wire_recorder_flushes_live_frames_before_close(tmp_path: Path) ->
         assert [r["dir"] for r in records] == ["out", "in"]
 
 
+async def test_send_nowait_on_closed_channel_does_not_record_or_count(tmp_path: Path) -> None:
+    """Issue #33: rejected sends must not increment frames_out or write to record_path."""
+    tap = tmp_path / "rejected.jsonl"
+    echo = "import sys\nfor line in sys.stdin:\n sys.stdout.write(line); sys.stdout.flush()"
+    ch = StdioChannel.spawn([sys.executable, "-u", "-c", echo], record_path=tap)
+    ch.end_input()
+    with pytest.raises(ChannelClosedError):
+        ch.send_nowait(b'{"rejected":"after_end_input"}')
+    await ch.close()
+    with pytest.raises(ChannelClosedError):
+        ch.send_nowait(b'{"rejected":"after_close"}')
+
+    assert ch.stats.frames_out == 0
+    assert tap.read_text() == ""
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix raw pipe fd API")
 @pytest.mark.parametrize(
     ("data", "expected_reason", "expected_preview"),
